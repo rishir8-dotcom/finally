@@ -208,9 +208,11 @@ initial = db.last_trade_price_by_ticker(tickers=db.position_tickers())   # {tick
 SimulatorDataSource(cache, initial_prices=initial)    # factory forwards it
 ```
 
-The priority is `initial_prices` first, then `SEED_PRICES`, then
+The priority is the ticker's **last price in this process** (if it was tracked,
+removed and re-added), then `initial_prices`, then `SEED_PRICES`, then
 `seed_price_for()`. Watchlist-only tickers starting from seed after a restart
-is fine, because nothing is valued against them.
+is fine, because nothing is valued against them. A re-added ticker also keeps
+its original session reference, so its "daily change %" doesn't reset to 0.
 
 ---
 

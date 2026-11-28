@@ -19,7 +19,11 @@ def make_sim(cache):
 
 def make_massive(cache):
     fake = FakeRESTClient(snapshots={t: snap(t, 100.0 + i, 99.0) for i, t in enumerate(UNIVERSE)})
-    return MassiveDataSource("k", cache, poll_interval=2.0, client=fake)
+    src = MassiveDataSource("k", cache, poll_interval=2.0, client=fake)
+    # Poll fast (bypassing the 2s floor) so "stop halts writes" is a real check:
+    # against a 2s interval a 50ms sleep would pass even if stop() did nothing.
+    src._interval = src._delay = 0.01
+    return src
 
 
 @pytest.fixture(params=[make_sim, make_massive], ids=["simulator", "massive"])
@@ -79,10 +83,16 @@ async def test_get_tickers_is_a_sorted_copy(source):
 async def test_stop_idempotent_and_halts_writes(source):
     src, cache = source
     await src.start(["AAPL"])
+    v = cache.version
+    for _ in range(50):  # prove the source is actively writing before we stop it
+        if cache.version > v:
+            break
+        await asyncio.sleep(0.01)
+    assert cache.version > v
     await src.stop()
     await src.stop()
     v = cache.version
-    await asyncio.sleep(0.05)
+    await asyncio.sleep(0.1)
     assert cache.version == v
 
 

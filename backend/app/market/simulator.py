@@ -47,6 +47,7 @@ class GBMSimulator:
 
         self._tickers: list[str] = []  # insertion order defines matrix rows
         self._prices: dict[str, float] = {}  # FULL precision — never round state
+        self._last: dict[str, float] = {}  # outlives removal: re-adding resumes, no jump
         self._params: dict[str, dict[str, float]] = {}
         self._cholesky: np.ndarray | None = None
 
@@ -80,18 +81,23 @@ class GBMSimulator:
         return out
 
     def add_ticker(self, ticker: str) -> None:
-        ticker = normalize_ticker(ticker)
-        if not ticker or ticker in self._prices:
-            return
-        self._add_ticker_internal(ticker)
-        self._rebuild_cholesky()
+        self.add_tickers([ticker])
+
+    def add_tickers(self, tickers: Iterable[str]) -> None:
+        """Add several tickers with a single O(n³) Cholesky rebuild."""
+        before = len(self._tickers)
+        for t in tickers:
+            self._add_ticker_internal(t)
+        if len(self._tickers) != before:
+            self._rebuild_cholesky()
 
     def remove_ticker(self, ticker: str) -> None:
         ticker = normalize_ticker(ticker)
         if ticker not in self._prices:
             return
         self._tickers.remove(ticker)
-        del self._prices[ticker], self._params[ticker]
+        self._last[ticker] = self._prices.pop(ticker)
+        del self._params[ticker]
         self._rebuild_cholesky()
 
     def get_price(self, ticker: str) -> float | None:
@@ -109,7 +115,10 @@ class GBMSimulator:
         if not ticker or ticker in self._prices:
             return
         self._tickers.append(ticker)
-        self._prices[ticker] = self._initial.get(ticker) or seed_price_for(ticker)
+        # Priority: last price this process saw > initial_prices (restart) > seed
+        self._prices[ticker] = (
+            self._last.get(ticker) or self._initial.get(ticker) or seed_price_for(ticker)
+        )
         self._params[ticker] = params_for(ticker)
 
     def _rebuild_cholesky(self) -> None:
@@ -160,14 +169,16 @@ class SimulatorDataSource(MarketDataSource):
             initial_prices=initial_prices,
             rng=np.random.default_rng(seed),
         )
-        self._reference: dict[str, float] = {}  # session-open price per ticker
+        self._reference: dict[str, float] = {}  # session-open price; survives removal
         self._task: asyncio.Task | None = None
         self._stopped = False
         self._last_update: float | None = None
 
     async def start(self, tickers: Iterable[str]) -> None:
-        for t in tickers:
-            self._track(normalize_ticker(t))  # cache populated before we return
+        wanted = [normalize_ticker(t) for t in tickers if t and t.strip()]
+        self._sim.add_tickers(wanted)  # one Cholesky rebuild, not one per ticker
+        for t in wanted:
+            self._track(t)  # cache populated before we return
         self._task = asyncio.create_task(self._run_loop(), name="simulator-loop")
         logger.info("Simulator started: %d tickers", len(self._sim.get_tickers()))
 
@@ -183,14 +194,13 @@ class SimulatorDataSource(MarketDataSource):
 
     async def add_ticker(self, ticker: str) -> None:
         ticker = normalize_ticker(ticker)
-        if ticker and ticker not in self._reference:
+        if ticker and ticker not in self._sim.get_tickers():
             self._track(ticker)
             logger.info("Simulator: added %s", ticker)
 
     async def remove_ticker(self, ticker: str) -> None:
         ticker = normalize_ticker(ticker)
-        self._sim.remove_ticker(ticker)
-        self._reference.pop(ticker, None)
+        self._sim.remove_ticker(ticker)  # _reference is kept: a re-add resumes its session
         self._cache.remove(ticker)
 
     def get_tickers(self) -> list[str]:
@@ -205,12 +215,12 @@ class SimulatorDataSource(MarketDataSource):
         """Add to the model and write the first cache entry, carrying reference_price."""
         if not ticker:
             return
-        self._sim.add_ticker(ticker)
+        self._sim.add_ticker(ticker)  # no-op if start() already batch-added it
         price = self._sim.get_price(ticker)
         if price is None or self._stopped:
             return
-        self._reference[ticker] = price
-        self._cache.update(ticker, price, reference_price=price)
+        ref = self._reference.setdefault(ticker, price)  # session open: first time only
+        self._cache.update(ticker, price, reference_price=ref)
         self._last_update = time.time()
 
     async def _run_loop(self) -> None:

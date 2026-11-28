@@ -2,7 +2,7 @@
 
 import pytest
 
-from app.market.models import PriceUpdate
+from app.market.models import PriceUpdate, round_price
 
 
 class TestPriceUpdate:
@@ -130,3 +130,24 @@ class TestReferencePrice:
         before = time.time()
         u = PriceUpdate("A", 1.0, 1.0)
         assert before <= u.timestamp <= time.time()
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        (190.126, 190.13),
+        (1.0, 1.0),
+        (0.99996, 1.0),
+        (0.123456, 0.1235),
+        (0.004, 0.004),
+        (0.0000123456, 0.00001235),
+    ],
+)
+def test_round_price(raw, expected):
+    assert round_price(raw) == expected
+
+
+@pytest.mark.parametrize("bad", [0, -0.01, float("nan"), float("-inf"), "190", None])
+def test_round_price_rejects_unpriceable(bad):
+    with pytest.raises(ValueError):
+        round_price(bad)

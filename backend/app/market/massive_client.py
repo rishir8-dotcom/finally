@@ -10,12 +10,17 @@ Two modes, chosen at start() by probing the snapshot endpoint:
 from __future__ import annotations
 
 import asyncio
+import calendar
 import json
 import logging
+import math
 import time
+from collections import deque
 from collections.abc import Iterable
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
 from typing import Literal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from massive import RESTClient
 from massive.exceptions import BadResponse
@@ -28,6 +33,11 @@ logger = logging.getLogger(__name__)
 
 ErrorKind = Literal["auth", "entitlement", "rate_limit", "not_found", "transient"]
 Row = tuple[float, float | None, float | None]  # (price, unix_seconds, reference_price)
+
+try:
+    _NEW_YORK: ZoneInfo | None = ZoneInfo("America/New_York")
+except ZoneInfoNotFoundError:  # pragma: no cover - depends on the host's tz database
+    _NEW_YORK = None
 
 
 # --- boundary helpers (pure, unit-testable) -------------------------------------
@@ -48,41 +58,70 @@ def to_unix_seconds(raw: int | float | None) -> float | None:
 
 
 def classify(exc: BaseException) -> ErrorKind:
-    """BadResponse carries only the body text; urllib3 MaxRetryError carries the status in text."""
-    text = str(exc)
-    low = text.lower()
+    """Map a client exception to how the poller should react.
+
+    BadResponse (401/403/404…) carries only the body text, so classify it from the
+    parsed body's own fields — never a substring of the whole text, which includes a
+    hex request_id that can contain "429" by chance. A 429 never arrives as a
+    BadResponse: urllib3 raises MaxRetryError("... too many 429 error responses").
+    """
     if isinstance(exc, BadResponse):
         try:
-            body = json.loads(text)
+            body = json.loads(str(exc))
         except ValueError:
-            body = {}
-        status = str(body.get("status", "")).upper() if isinstance(body, dict) else ""
-        if status == "NOT_AUTHORIZED" or "not entitled" in low:
+            body = None
+        if not isinstance(body, dict):
+            low = str(exc).lower()
+            return "rate_limit" if "too many requests" in low else "transient"
+        status = str(body.get("status", "")).upper()
+        message = f"{body.get('error', '')} {body.get('message', '')}".lower()
+        if status == "NOT_AUTHORIZED" or "not entitled" in message:
             return "entitlement"
-        if "api key" in low:
+        if "api key" in message:
             return "auth"
-        if status == "NOT_FOUND" or "not found" in low:
+        if status == "NOT_FOUND" or "not found" in message:
             return "not_found"
-    if "429" in text or "too many" in low:
+        if "too many requests" in message or "rate limit" in message:
+            return "rate_limit"
+        return "transient"
+    text = str(exc).lower()
+    if "429" in text or "too many requests" in text:
         return "rate_limit"
     return "transient"
+
+
+def _positive(x) -> float | None:
+    return x if isinstance(x, int | float) and math.isfinite(x) and x > 0 else None
 
 
 def price_from_snapshot(snap) -> Row | None:
     """Best current price from a TickerSnapshot. Never raises.
 
     Fallback chain: last_trade.price → min.close → day.close → prev_day.close,
-    skipping None and 0 (day.c is 0 between ~3:30am ET and the first trade).
+    skipping None, 0 (day.c is 0 between ~3:30am ET and the first trade) and any
+    other non-positive value, so nothing unpriceable ever reaches the cache.
     """
     prev = snap.prev_day
-    ref = prev.close if prev is not None and prev.close else None
+    ref = _positive(prev.close) if prev is not None else None
     lt = snap.last_trade
-    if lt is not None and lt.price:
-        return lt.price, to_unix_seconds(lt.sip_timestamp), ref  # sip_timestamp is ns
+    if lt is not None and (price := _positive(lt.price)) is not None:
+        return price, to_unix_seconds(lt.sip_timestamp), ref  # sip_timestamp is ns
     for bar in (snap.min, snap.day, prev):
-        if bar is not None and bar.close:
-            return bar.close, to_unix_seconds(bar.timestamp), ref
+        if bar is not None and (price := _positive(bar.close)) is not None:
+            return price, to_unix_seconds(bar.timestamp), ref
     return None
+
+
+def session_close_ts(session: date) -> float:
+    """Unix seconds of 16:00 New York time on `session`, whatever the host time zone.
+
+    `time.mktime` reads a date as *local* midnight, so on a Mac set to New York the
+    old `mktime(...) + 21h` landed 5h late (and on the next UTC day).
+    """
+    if _NEW_YORK is not None:
+        return datetime.combine(session, dtime(16, 0), _NEW_YORK).timestamp()
+    # No tz database (e.g. a slim image without tzdata): EST approximation, 1h off in summer
+    return calendar.timegm(session.timetuple()) + 21 * 3600
 
 
 # --- the source -------------------------------------------------------------------
@@ -92,7 +131,8 @@ class MassiveDataSource(MarketDataSource):
     MAX_BACKOFF = 60.0
     UNHEALTHY_AFTER = 5  # consecutive failures
     EOD_LOOKBACK_DAYS = 5  # covers a holiday next to a weekend
-    EOD_SPACING = 13.0  # seconds between EOD-mode requests (free tier: 5/min)
+    EOD_SPACING = 13.0  # minimum seconds between EOD-mode passes
+    FREE_TIER_PER_MIN = 5  # Basic plan budget; EOD mode paces itself against it
 
     def __init__(
         self,
@@ -123,6 +163,7 @@ class MassiveDataSource(MarketDataSource):
         self._closes: dict[str, float] = {}  # whole market, latest session
         self._ref_closes: dict[str, float] = {}  # whole market, session before
         self._ref_pending = False
+        self._requests: deque[float] = deque(maxlen=32)  # monotonic send times
 
         self._wake = asyncio.Event()
         self._task: asyncio.Task | None = None
@@ -233,9 +274,26 @@ class MassiveDataSource(MarketDataSource):
     def _next_delay(self) -> float:
         if self._mode == "eod":
             if self._ref_pending or not self._closes:
-                return self.EOD_SPACING
+                # A pass may walk back several days, one request each. Wait for a 429
+                # backoff, and for the free-tier minute window to have room for 2 requests.
+                backoff = self._delay if self._delay > self._interval else 0.0
+                return max(self.EOD_SPACING, backoff, self._budget_wait(slots=2))
             return self._eod_refresh
         return self._delay
+
+    def _note_request(self) -> None:
+        """Called (from the worker thread) just before each HTTP request."""
+        self._requests.append(time.monotonic())
+
+    def _budget_wait(self, slots: int) -> float:
+        """Seconds until the last 60s holds at most FREE_TIER_PER_MIN - slots requests."""
+        allowed = self.FREE_TIER_PER_MIN - slots
+        now = time.monotonic()
+        recent = [t for t in self._requests if now - t < 60.0]
+        if len(recent) <= allowed:
+            return 0.0
+        # the (len - allowed)-th oldest request has to age out of the window
+        return recent[len(recent) - allowed - 1] + 60.0 - now
 
     async def _sleep_or_wake(self, timeout: float) -> None:
         try:
@@ -259,7 +317,7 @@ class MassiveDataSource(MarketDataSource):
         self._failures += 1
         if kind == "rate_limit":
             self._delay = min(self.MAX_BACKOFF, max(self._delay, self._interval) * 2)
-            logger.warning("Massive rate-limited; next poll in %.0fs", self._delay)
+            logger.warning("Massive rate-limited; next poll in %.0fs", self._next_delay())
         else:
             self._delay = self._interval
             logger.warning("Massive poll failed (%s): %s", kind, exc)
@@ -281,17 +339,21 @@ class MassiveDataSource(MarketDataSource):
         rows = await asyncio.to_thread(self._fetch_snapshot_rows, tickers)
         if self._stopped:
             return
+        wrote = False
         for ticker, (price, ts, ref) in rows.items():
             if ticker in self._tickers:  # removed mid-flight? drop it
                 self._cache.update(ticker, price, timestamp=ts, reference_price=ref)
+                wrote = True
         missing = set(tickers) - rows.keys()
         if missing:
             logger.debug("Massive: no price for %s", sorted(missing))
-        self._last_update = time.time()
+        if wrote:
+            self._last_update = time.time()
 
     def _fetch_snapshot_rows(self, tickers: list[str]) -> dict[str, Row]:
         """Runs in a worker thread: network + parse, so the loop never sees raw models."""
         out: dict[str, Row] = {}
+        self._note_request()
         for snap in self._client.get_snapshot_all(SnapshotMarketType.STOCKS, tickers=tickers):
             if snap.ticker and (row := price_from_snapshot(snap)) is not None:
                 out[snap.ticker] = row
@@ -322,10 +384,9 @@ class MassiveDataSource(MarketDataSource):
             for t in self.get_tickers():
                 self._write_eod(t)
             return
-        previous = self._session
+        # Hourly refresh. If a new session has closed, _load_latest_session rolls the
+        # old closes forward as the new reference (no extra request).
         await self._load_latest_session()
-        if self._session != previous:  # a new session closed
-            self._ref_pending = True
 
     async def _load_latest_session(self) -> None:
         session, closes = await asyncio.to_thread(self._latest_session_closes, date.today())
@@ -341,8 +402,9 @@ class MassiveDataSource(MarketDataSource):
         d = before
         for _ in range(self.EOD_LOOKBACK_DAYS):
             d -= timedelta(days=1)
+            self._note_request()
             bars = self._client.get_grouped_daily_aggs(d.isoformat(), adjusted=True)
-            closes = {b.ticker: b.close for b in bars if b.ticker and b.close}
+            closes = {b.ticker: b.close for b in bars if b.ticker and _positive(b.close)}
             if closes:
                 return d, closes
         raise LookupError(
@@ -356,13 +418,7 @@ class MassiveDataSource(MarketDataSource):
         self._cache.update(
             ticker,
             price,
-            timestamp=self._session_close_ts(),
+            timestamp=session_close_ts(self._session) if self._session else None,
             reference_price=self._ref_closes.get(ticker),
         )
         self._last_update = time.time()
-
-    def _session_close_ts(self) -> float | None:
-        if self._session is None:
-            return None
-        # 16:00 America/New_York ≈ 21:00 UTC (20:00 in summer); display-only, 1h slop is fine
-        return time.mktime(self._session.timetuple()) + 21 * 3600

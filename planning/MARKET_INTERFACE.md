@@ -115,7 +115,10 @@ Invariants:
   can hold one without a lock.
 - **`timestamp` is always Unix seconds.** Massive's ns/ms values are
   normalized at the boundary (`MASSIVE_API.md` §6).
-- Prices are rounded to 2dp **by the cache**, not by the producer.
+- Prices are rounded **by the cache**, not by the producer (`round_price`): to cents at
+  $1 and above, and to 4 significant figures below $1, so a $0.004 stock is never stored
+  as `0.00`. A price that is ≤ 0 or non-finite raises `ValueError` and is never stored.
+  A bad `reference_price` is dropped, and the prior one is kept.
 
 ---
 
@@ -295,7 +298,10 @@ whatever the user does.
 
 - **entitlement:** switch to EOD mode.
 - **auth:** set `healthy=False` and stop polling.
-- **rate_limit:** double the next delay, up to 60s.
+- **rate_limit:** double the next delay, up to 60s (in EOD mode too).
+- **EOD pacing:** every request is timestamped. An EOD pass that may walk back
+  several days waits until the last 60s holds at most 3 requests, leaving 2 of the free
+  plan's 5/min for the pass.
 - **transient:** use the normal delay.
 - **5 consecutive failures:** set `healthy=False` until the next success.
 
@@ -421,7 +427,7 @@ happens in `start()`.
 |---|---|---|
 | `MASSIVE_API_KEY` | empty | Set → Massive; empty → simulator |
 | `MASSIVE_POLL_INTERVAL` | `15` | Snapshot-mode seconds between polls (floor 2) |
-| `MASSIVE_EOD_REFRESH` | `3600` | EOD-mode seconds between refreshes |
+| `MASSIVE_EOD_REFRESH` | `3600` | EOD-mode seconds between refreshes (floor 60) |
 | `MASSIVE_REALTIME` | `false` | Label snapshot data "realtime" instead of "delayed" |
 
 ---
@@ -485,8 +491,9 @@ def health(request: Request):
 4. Every 15s with nothing new it sends a **comment heartbeat** (`: ping\n\n`),
    so proxies don't close an idle EOD-mode stream. A comment doesn't fire
    `onmessage`.
-5. The loop exits on `request.is_disconnected()`, and swallows
-   `CancelledError` at shutdown.
+5. The loop exits on `request.is_disconnected()`. On cancellation, `CancelledError`
+   propagates (it isn't swallowed). uvicorn waits for open streams before shutting
+   down, so run it with `--timeout-graceful-shutdown 3` (`MARKET_DATA_DESIGN.md` §11.2)
 
 ```
 retry: 1000

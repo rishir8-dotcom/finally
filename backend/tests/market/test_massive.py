@@ -1,7 +1,7 @@
 """MassiveDataSource tests — all against real massive models via FakeRESTClient."""
 
 import asyncio
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 from massive.rest.models import TickerSnapshot
@@ -12,6 +12,7 @@ from app.market.massive_client import (
     MassiveDataSource,
     classify,
     price_from_snapshot,
+    session_close_ts,
     to_unix_seconds,
 )
 
@@ -355,7 +356,8 @@ async def test_eod_no_session_found_is_a_soft_error():
     await src.start(["AAPL"])
     assert src.status().mode == "eod" and src._failures == 1
     assert len([c for c in fake.calls if c[0] == "grouped"]) == src.EOD_LOOKBACK_DAYS
-    assert src._next_delay() == src.EOD_SPACING  # retry soon
+    # 6 requests just went out (probe + 5 empty days): the retry waits for the minute window
+    assert 55.0 < src._next_delay() <= 60.0
     await src.stop()
 
 
@@ -395,4 +397,138 @@ async def test_eod_remove_then_add_does_not_write_untracked():
     await src.remove_ticker("AAPL")
     await src._refresh_eod()
     assert "AAPL" not in cache
+    await src.stop()
+
+
+# --- review fixes: regression tests -----------------------------------------------
+
+
+@pytest.mark.parametrize("tz", ["UTC", "America/New_York", "Asia/Tokyo"])
+def test_session_close_ts_ignores_host_time_zone(monkeypatch, tz):
+    """§4.2: 16:00 New York, whatever TZ the backend runs in (was 5h late on a NY Mac)."""
+    import time as _time
+
+    monkeypatch.setenv("TZ", tz)
+    _time.tzset()
+    try:
+        winter = session_close_ts(date(2026, 11, 27))  # EST, UTC-5
+        summer = session_close_ts(date(2026, 7, 2))  # EDT, UTC-4
+    finally:
+        monkeypatch.undo()
+        _time.tzset()
+    assert winter == datetime(2026, 11, 27, 21, 0, tzinfo=UTC).timestamp()
+    assert summer == datetime(2026, 7, 2, 20, 0, tzinfo=UTC).timestamp()
+
+
+def test_classify_ignores_429_inside_request_id():
+    """§4.4: a hex request_id containing "429" is not a rate limit."""
+    from massive.exceptions import BadResponse
+
+    err = BadResponse('{"status":"ERROR","request_id":"ab429f","error":"bad param"}')
+    assert classify(err) == "transient"
+    assert classify(BadResponse('{"status":"ERROR","error":"Too many requests"}')) == ("rate_limit")
+    assert classify(BadResponse("<html>429 Too Many Requests</html>")) == "rate_limit"
+
+
+def test_nonpositive_prices_never_returned():
+    """§4.1: a negative or zero print falls through to the next source in the chain."""
+    s = TickerSnapshot.from_dict(
+        {"ticker": "X", "lastTrade": {"p": -1.0, "t": 1}, "min": {"c": 0}, "prevDay": {"c": 3.5}}
+    )
+    assert price_from_snapshot(s)[0] == 3.5
+    s = TickerSnapshot.from_dict({"ticker": "X", "prevDay": {"c": -2.0}})
+    assert price_from_snapshot(s) is None
+
+
+async def test_sub_cent_snapshot_price_survives_the_cache():
+    cache = PriceCache()
+    src = MassiveDataSource(
+        "k", cache, client=FakeRESTClient(snapshots={"PNNY": snap("PNNY", 0.0042, 0.004)})
+    )
+    await src.start(["PNNY"])
+    u = cache.get("PNNY")
+    assert (u.price, u.reference_price, u.day_change_percent) == (0.0042, 0.004, 5.0)
+    await src.stop()
+
+
+async def test_last_update_only_when_something_was_written():
+    """§4.7d: a poll that priced nothing is not a 'successful cache write'."""
+    src = MassiveDataSource("k", PriceCache(), client=FakeRESTClient())
+    await src.start(["ZZZZ"])  # absent from the response
+    assert src.status().last_update is None
+    await src.stop()
+
+
+async def test_free_tier_budget_after_holiday_start():
+    """§4.3: Tuesday after a Monday holiday: 5 requests at start, so the reference
+    pass must wait for the minute window instead of sending a 6th within 13s."""
+    fake = FakeRESTClient(
+        snapshot_error=FORBIDDEN,
+        grouped={days_ago(4): [{"T": "AAPL", "c": 1.0}], days_ago(5): [{"T": "AAPL", "c": 0.9}]},
+    )
+    src = MassiveDataSource("k", PriceCache(), client=fake)
+    await src.start(["AAPL"])
+    assert len(fake.calls) == 5  # probe + 4 walk-back days
+    assert src._next_delay() > 55.0  # not 13s: wait until 2 slots are free
+    src._requests = type(src._requests)(t - 61.0 for t in src._requests)  # a minute passes
+    assert src._next_delay() == src.EOD_SPACING
+    await src.stop()
+
+
+async def test_eod_rate_limit_backoff_is_honoured():
+    """§4.3: a 429 during an EOD pass lengthens the next delay (it used to stay at 13s)."""
+    fake = FakeRESTClient(snapshot_error=FORBIDDEN, grouped={days_ago(1): [{"T": "A", "c": 1.0}]})
+    src = MassiveDataSource("k", PriceCache(), client=fake)
+    await src.start(["A"])
+    src._requests.clear()
+    assert src._ref_pending and src._next_delay() == src.EOD_SPACING
+    src._on_error(MaxRetryError(None, "/v2", "too many 429 error responses"))
+    assert src._next_delay() == 30.0
+    src._on_error(MaxRetryError(None, "/v2", "too many 429 error responses"))
+    assert src._next_delay() == 60.0
+    await src.stop()
+
+
+async def test_eod_new_session_rolls_forward_without_extra_request():
+    """§4.7c: a new session reuses the old closes as reference; no second walk."""
+    fake = FakeRESTClient(
+        snapshot_error=FORBIDDEN,
+        grouped={days_ago(2): [{"T": "AAPL", "c": 100.0}], days_ago(3): [{"T": "AAPL", "c": 90.0}]},
+    )
+    src = MassiveDataSource("k", PriceCache(), client=fake)
+    await src.start(["AAPL"])
+    await src._refresh_eod()  # reference pass
+    fake.grouped[days_ago(1)] = [{"T": "AAPL", "c": 110.0}]
+    n = len(fake.calls)
+    await src._refresh_eod()  # hourly refresh finds the new session
+    assert len(fake.calls) == n + 1 and not src._ref_pending
+    assert src._next_delay() == src._eod_refresh
+    await src.stop()
+
+
+async def test_eod_mode_through_the_real_loop():
+    """§5.1: no hand-cranked _refresh_eod(): the background task does the reference
+    pass, recovers from an empty first load, and then refreshes."""
+    fake = FakeRESTClient(snapshot_error=FORBIDDEN)  # first load: nothing found
+    cache = PriceCache()
+    src = MassiveDataSource("k", cache, client=fake)
+    src.EOD_SPACING = 0.01
+    src.FREE_TIER_PER_MIN = 1000  # pacing is tested above; keep this one fast
+    src._eod_refresh = 0.01
+    await src.start(["AAPL"])
+    assert "AAPL" not in cache and src._failures == 1
+    fake.grouped = {
+        days_ago(1): [{"T": "AAPL", "c": 191.0}],
+        days_ago(2): [{"T": "AAPL", "c": 189.0}],
+    }
+    for _ in range(100):
+        u = cache.get("AAPL")
+        if u is not None and u.reference_price is not None:
+            break
+        await asyncio.sleep(0.01)
+    assert (u.price, u.reference_price) == (191.0, 189.0)
+    assert src.status().healthy and src._failures == 0 and not src._task.done()
+    n = len(fake.calls)
+    await asyncio.sleep(0.05)
+    assert len(fake.calls) > n  # steady-state refreshes keep running
     await src.stop()

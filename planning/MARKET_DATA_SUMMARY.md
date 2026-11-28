@@ -1,7 +1,8 @@
 # Market Data Backend — Summary
 
 **Status:** Complete. Implements `MARKET_DATA_DESIGN.md` (v2), covering every checklist item in
-`MARKET_INTERFACE.md` §13 and `MARKET_SIMULATOR.md` §11. 152 tests, 99% coverage, lint clean.
+`MARKET_INTERFACE.md` §13 and `MARKET_SIMULATOR.md` §11, plus every fix from the code review
+(`MARKET_DATA_REVIEW.md` §8). 189 tests, 99% coverage, lint clean.
 
 ## What Was Built
 
@@ -24,7 +25,7 @@ MarketDataSource (ABC)
 | File | Purpose |
 |------|---------|
 | `models.py` | `PriceUpdate` — frozen; tick change (flash) + day change vs. `reference_price` |
-| `cache.py` | `PriceCache` — 2dp rounding, keep-prior reference, version bumps on update and remove |
+| `cache.py` | `PriceCache` — `round_price` (cents ≥ $1, 4 sig. figs below; rejects ≤ 0), keep-prior reference, version bumps on update and remove |
 | `interface.py` | `MarketDataSource` ABC, `SourceStatus`, `normalize_ticker`, `is_well_formed` |
 | `seed_prices.py` | Seed prices, σ/μ per ticker, correlation groups (PD invariant asserted), crc32 seed for unknowns |
 | `simulator.py` | `GBMSimulator` (pure math, injected RNG) + `SimulatorDataSource` (async adapter) |
@@ -50,9 +51,24 @@ MarketDataSource (ABC)
 - **SSE.** Router built per call (no double registration), cache getter, heartbeat, `data: {}`
   on an empty cache so removed tickers clear.
 
+## Review Fixes (after v2)
+
+All issues in `MARKET_DATA_REVIEW.md` were fixed, each with a regression test:
+
+- **Sub-cent prices** no longer round to `0.00`. The cache rejects non-positive prices.
+- **EOD timestamps** are 16:00 New York time on any host (they were 5h late on a NY-zoned Mac). `tzdata` was added.
+- **Free-tier pacing:** EOD passes wait for room in the 5 req/min window and honour 429 backoff.
+- **`classify()`** no longer mistakes a `request_id` containing "429" for a rate limit.
+- **Simulator:** a re-added ticker resumes its price and session reference. `start()` rebuilds Cholesky once.
+- **Shutdown:** measured that an open SSE tab blocks uvicorn shutdown forever. Run uvicorn
+  with `--timeout-graceful-shutdown 3` (`MARKET_DATA_DESIGN.md` §11.2, `PLAN.md` §11).
+- **Deps:** `massive>=2.2,<3`. `rich` moved to the `dev` extra.
+- **Tests:** EOD mode driven through the real loop, an end-to-end ASGI SSE request, and a
+  conformance `stop` check that now fails if `stop()` does nothing.
+
 ## Tests
 
-`backend/tests/market/` — 152 tests:
+`backend/tests/market/` — 189 tests:
 
 | Module | Covers |
 |--------|--------|
@@ -92,5 +108,5 @@ App-layer wiring (lifespan, `sync_tracked_tickers`, routes, `/api/health`) is sp
 ## Demo
 
 ```bash
-cd backend && uv run market_data_demo.py
+cd backend && uv run --extra dev market_data_demo.py
 ```
