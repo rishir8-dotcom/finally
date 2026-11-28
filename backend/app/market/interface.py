@@ -51,7 +51,11 @@ class MarketDataSource(ABC):
 
     @abstractmethod
     async def add_ticker(self, ticker: str) -> None:
-        """Normalize. Idempotent. Price as soon as the source can."""
+        """Normalize. Idempotent. Price as soon as the source can.
+
+        Does NOT check the symbol: the simulator will happily price "A B". Callers
+        adding a user-typed ticker must `await validate_ticker(t)` first.
+        """
 
     @abstractmethod
     async def remove_ticker(self, ticker: str) -> None:

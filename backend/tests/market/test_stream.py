@@ -1,4 +1,4 @@
-"""SSE stream tests: the event generator directly, plus one end-to-end HTTP check."""
+"""SSE stream tests: the event generator directly, plus an end-to-end ASGI request."""
 
 import asyncio
 import json
@@ -83,7 +83,8 @@ async def test_no_heartbeat_before_interval():
     assert ": ping\n\n" not in frames
 
 
-async def test_cancellation_ends_quietly():
+async def test_cancellation_propagates():
+    """Review §4.7g: CancelledError is no longer swallowed: the task ends *cancelled*."""
     cache = PriceCache()
 
     async def consume():
@@ -94,7 +95,7 @@ async def test_cancellation_ends_quietly():
     await asyncio.sleep(0.03)
     task.cancel()
     await asyncio.gather(task, return_exceptions=True)
-    assert task.done()
+    assert task.cancelled()
 
 
 def test_router_factory_is_reentrant():
@@ -112,3 +113,60 @@ def test_router_resolves_cache_lazily_via_getter():
     route = next(r for r in app.routes if getattr(r, "path", "") == "/api/stream/prices")
     assert "GET" in route.methods
     holder["cache"] = PriceCache()  # set after mounting — no error at include time
+
+
+async def test_http_endpoint_end_to_end():
+    """Review §5.2: a real request through FastAPI: status, media type, headers and the
+    first frames, with the cache resolved through the getter at request time."""
+    app = FastAPI()
+    holder = {}
+    app.include_router(create_stream_router(lambda: holder["cache"], interval=0.005))
+    holder["cache"] = PriceCache()
+    holder["cache"].update("AAPL", 190.0, reference_price=189.0)
+
+    messages: list[dict] = []
+    got_two_frames = asyncio.Event()
+    request_sent = False
+
+    async def receive():
+        nonlocal request_sent
+        if not request_sent:
+            request_sent = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await got_two_frames.wait()  # then the "browser tab closes"
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        messages.append(message)
+        bodies = [m for m in messages if m["type"] == "http.response.body" and m.get("body")]
+        if len(bodies) >= 2:
+            got_two_frames.set()
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/api/stream/prices",
+        "raw_path": b"/api/stream/prices",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"test")],
+        "client": ("127.0.0.1", 1),
+        "server": ("test", 80),
+    }
+    await asyncio.wait_for(app(scope, receive, send), timeout=5)
+
+    start = messages[0]
+    assert start["type"] == "http.response.start" and start["status"] == 200
+    headers = {k.decode(): v.decode() for k, v in start["headers"]}
+    assert headers["content-type"].startswith("text/event-stream")
+    assert headers["cache-control"] == "no-cache"
+    assert headers["connection"] == "keep-alive"
+    assert headers["x-accel-buffering"] == "no"
+
+    body = b"".join(m.get("body", b"") for m in messages[1:]).decode()
+    assert body.startswith("retry: 1000\n\n")
+    frame = next(line for line in body.split("\n\n") if line.startswith("data: "))
+    assert json.loads(frame[6:])["AAPL"]["reference_price"] == 189.0

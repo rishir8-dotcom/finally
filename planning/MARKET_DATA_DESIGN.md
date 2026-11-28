@@ -16,7 +16,26 @@ full module source. The checklists in `MARKET_INTERFACE.md` §13 and
 `MARKET_SIMULATOR.md` §11 are all covered here. §13 below maps each item to the
 code.
 
-Status: `backend/app/market/` already exists (73 passing tests). The code here
+> **Post-review update (2026-11-28).** This design was built, reviewed
+> (`MARKET_DATA_REVIEW.md`) and the review's fixes applied. **`backend/app/market/`
+> is now the source of truth.** The module listings below are the v2 build and
+> differ from the code in these places:
+>
+> - `cache.py` / `models.py`: prices go through `round_price()`, which rounds to cents at
+>   $1 and above and to 4 significant figures below $1. Non-positive and non-finite prices
+>   raise `ValueError`, and a bad `reference_price` is dropped (§3 below).
+> - `massive_client.py`: `session_close_ts()` uses `America/New_York` (was host-TZ
+>   `mktime`). EOD passes pace themselves against the 5 req/min budget
+>   (`_note_request` / `_budget_wait`) and honour 429 backoff. `classify()` reads
+>   `BadResponse` bodies field by field. `price_from_snapshot` skips non-positive values.
+>   A new session rolls the reference forward with no extra request. `last_update`
+>   is set only when a poll wrote something.
+> - `simulator.py`: `GBMSimulator.add_tickers()` (one Cholesky rebuild at start). A removed
+>   ticker that's re-added resumes its last price and its session reference.
+> - `stream.py`: `CancelledError` propagates instead of being swallowed.
+> - Run uvicorn with `--timeout-graceful-shutdown` (§11.2).
+
+Status (pre-build, historical): `backend/app/market/` already existed (73 passing tests). The code here
 is the **target** version of each file. Replacing the current file with it
 applies every fix those docs call for. The one defect that matters most is that
 the Massive poller **never writes a price against the real API**
@@ -195,7 +214,10 @@ Decisions (`MARKET_INTERFACE.md` §4):
   producer sets it once, and later ticks don't need to repeat it.
 - The first update for a ticker has `previous_price == price`, so it's flat and
   doesn't flash.
-- **The cache rounds to 2dp.** Producers don't.
+- **The cache rounds prices; producers don't.** Prices of $1 and above round to cents.
+  Prices below $1 keep 4 significant figures, so a $0.004 stock stays $0.004 instead of
+  becoming a free $0.00 fill. A price ≤ 0 or non-finite raises `ValueError` and is never
+  stored (post-review; the listing below shows the original `round(price, 2)`).
 - `version` is bumped on `update()` **and** on `remove()`, so the SSE stream
   drops a removed ticker on its next 500ms check.
 - `version` is read under the lock, so the cache is also correct on no-GIL
@@ -1408,6 +1430,18 @@ def health(request: Request):
     # 200 even when market data is unhealthy: the app is up; the badge shows the problem
     return {"status": "ok", "market": asdict(request.app.state.market.status())}
 ```
+
+**Run uvicorn with a graceful-shutdown timeout:**
+
+```bash
+uvicorn app.main:app --host 0.0.0.0 --port 8000 --timeout-graceful-shutdown 3
+```
+
+An SSE stream never ends by itself, and by default uvicorn waits for every open
+response before running the lifespan shutdown. This was measured: with one browser tab
+open, SIGTERM did **not** stop the server at all, and `docker stop` would SIGKILL after 10s
+without ever calling `source.stop()`. With `--timeout-graceful-shutdown 2`, it exited in 2.2s,
+with open streams cancelled and then the lifespan shutdown run.
 
 `/api/health` response (simulator):
 

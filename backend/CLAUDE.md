@@ -30,7 +30,9 @@ Full design: `planning/MARKET_DATA_DESIGN.md` (contract in `planning/MARKET_INTE
   drive the flash; `day_change`, `day_change_percent` — vs. reference, `None` if unknown,
   drive "daily change %". `to_dict()` is the exact SSE/REST shape.
 
-- **`PriceCache`** — Thread-safe in-memory store; rounds prices to 2dp.
+- **`PriceCache`** — Thread-safe in-memory store. Rounds prices to cents at $1 and above,
+  and to 4 significant figures below $1. A price ≤ 0 or non-finite raises `ValueError`, so a
+  cached price is never `0`. Routes still treat `get_price() is None` as 409 (not priced yet).
   - `update(ticker, price, *, timestamp=None, reference_price=None) -> PriceUpdate`
     — omitting `reference_price` keeps the prior entry's reference
   - `get(ticker)`, `get_price(ticker)` (→ `None` if unpriced), `get_all()`, `remove(ticker)`
@@ -70,6 +72,9 @@ Sends `retry: 1000`, then a full `{ticker: PriceUpdate.to_dict()}` snapshot when
 cache version changes (checked every 500ms), `: ping` after 15s idle, and `data: {}` when
 the cache is empty. Clients replace their state with each frame rather than merging.
 
+Run uvicorn with `--timeout-graceful-shutdown 3`. An open SSE stream otherwise blocks
+shutdown forever, and `source.stop()` never runs (measured; `MARKET_DATA_DESIGN.md` §11.2).
+
 ### Seed Data
 
 Default tickers: AAPL, GOOGL, MSFT, AMZN, TSLA, NVDA, META, JPM, V, NFLX. Seed prices,
@@ -91,5 +96,5 @@ contract suite against both sources — add any new source to its parameters.
 ## Demo
 
 ```bash
-uv run market_data_demo.py   # Live terminal dashboard with simulated prices
+uv run --extra dev market_data_demo.py   # Live terminal dashboard (rich is a dev dependency)
 ```

@@ -419,7 +419,8 @@ Stage 2: Python 3.12 slim
   - uv sync (install Python dependencies from lockfile)
   - Copy frontend build output into a static/ directory
   - Expose port 8000
-  - CMD: uvicorn serving FastAPI app
+  - CMD: uvicorn serving FastAPI app, with `--timeout-graceful-shutdown 3` (open SSE
+    streams otherwise block shutdown indefinitely; see `MARKET_DATA_DESIGN.md` §11.2)
 ```
 
 FastAPI serves the static frontend files and all API routes on port 8000.

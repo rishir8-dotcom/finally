@@ -2,14 +2,11 @@
 
 import asyncio
 
-import pytest
-
 from app.market.cache import PriceCache
 from app.market.seed_prices import seed_price_for
 from app.market.simulator import GBMSimulator, SimulatorDataSource
 
 
-@pytest.mark.asyncio
 class TestSimulatorDataSource:
     """Integration tests for the SimulatorDataSource."""
 
@@ -94,22 +91,15 @@ class TestSimulatorDataSource:
 
         await source.stop()
 
-    async def test_exception_resilience(self):
-        """Test that simulator continues running after errors."""
+    async def test_task_stays_alive_across_ticks(self):
+        """The background task keeps running (failure resilience: test_loop_survives_a_failing_step)."""
         cache = PriceCache()
-        source = SimulatorDataSource(price_cache=cache, update_interval=0.05)
-
-        # Start with a valid ticker
+        source = SimulatorDataSource(price_cache=cache, update_interval=0.01)
         await source.start(["AAPL"])
-
-        # Wait for some updates
-        await asyncio.sleep(0.15)
-
-        # Task should still be running
-        assert source._task is not None
-        assert not source._task.done()
-
+        await asyncio.sleep(0.05)
+        assert source._task is not None and not source._task.done()
         await source.stop()
+        assert source._task is None
 
     async def test_custom_update_interval(self):
         """Test using a custom update interval."""
@@ -125,15 +115,14 @@ class TestSimulatorDataSource:
 
         await source.stop()
 
-    async def test_custom_event_probability(self):
-        """Test creating source with custom event probability."""
+    async def test_custom_event_probability_reaches_the_model(self):
+        """event_probability=1.0 is forwarded: every tick is a 2-5% shock."""
         cache = PriceCache()
-        # Very high event probability for testing
-        source = SimulatorDataSource(price_cache=cache, update_interval=0.1, event_probability=1.0)
+        source = SimulatorDataSource(price_cache=cache, update_interval=10, event_probability=1.0)
         await source.start(["AAPL"])
-
-        # Just verify it starts and stops cleanly
-        await asyncio.sleep(0.2)
+        before = source._sim._prices["AAPL"]
+        source._sim.step()
+        assert 0.019 < abs(source._sim._prices["AAPL"] / before - 1) < 0.051
         await source.stop()
 
 
@@ -215,3 +204,38 @@ async def test_loop_survives_a_failing_step(monkeypatch):
 def test_dt_scales_with_update_interval():
     src = SimulatorDataSource(PriceCache(), update_interval=1.0)
     assert src._sim._dt == 1.0 / GBMSimulator.TRADING_SECONDS_PER_YEAR
+
+
+async def test_readd_resumes_price_and_reference():
+    """Review §4.5: remove + re-add continues the path instead of snapping to the seed."""
+    cache = PriceCache()
+    src = SimulatorDataSource(cache, update_interval=10, seed=3)
+    await src.start(["AAPL", "MSFT"])
+    for _ in range(200):
+        for t, p in src._sim.step().items():
+            cache.update(t, p)
+    drifted = cache.get_price("AAPL")
+    assert drifted != 190.0
+    await src.remove_ticker("AAPL")
+    assert "AAPL" not in cache
+    await src.add_ticker("aapl")
+    u = cache.get("AAPL")
+    assert u.price == drifted  # no jump back to $190
+    assert u.reference_price == 190.0  # still the session open, so daily change % holds
+    await src.stop()
+
+
+async def test_start_rebuilds_cholesky_once(monkeypatch):
+    """Review §4.7f: start() batch-adds; one O(n^3) rebuild instead of one per ticker."""
+    src = SimulatorDataSource(PriceCache(), update_interval=10)
+    calls = {"n": 0}
+    real = src._sim._rebuild_cholesky
+
+    def counting():
+        calls["n"] += 1
+        real()
+
+    monkeypatch.setattr(src._sim, "_rebuild_cholesky", counting)
+    await src.start(["AAPL", "GOOGL", "MSFT", "JPM", "V"])
+    assert calls["n"] == 1 and src._sim._cholesky is not None
+    await src.stop()

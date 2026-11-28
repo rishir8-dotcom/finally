@@ -251,3 +251,40 @@ These aren't defects in `app/market/`. They're places the next phase can get wro
 4. Pin `massive>=2.2,<3` and move `rich` to dev (§4.7a–b).
 5. Address §4.6 while wiring `main.py`.
 6. The rest of §4.7 when convenient.
+
+---
+
+## 8. Resolution (2026-11-28, branch `fix/market-data-review-items`)
+
+Every item above was fixed. After the fixes: **189 tests pass** (`-W error`, so no warnings),
+**99% coverage** (`stream.py` now 100%), ruff lint and format are clean, and the demo runs.
+
+| Item | Fix | Regression test |
+|---|---|---|
+| §4.1 sub-cent → `0.0` | `models.round_price()`: cents ≥ $1, 4 significant figures below. `ValueError` for ≤ 0 / NaN / inf, so nothing unpriceable is stored. A bad `reference_price` is dropped. `price_from_snapshot` and EOD closes skip non-positive values | `test_cache.py::test_sub_cent_price_is_never_zero`, `test_unpriceable_values_rejected_and_not_stored`, `test_models.py::test_round_price*`, `test_massive.py::test_sub_cent_snapshot_price_survives_the_cache`, `test_nonpositive_prices_never_returned` |
+| §4.2 host-TZ timestamp | `session_close_ts()` = 16:00 `America/New_York` (handles DST). Added `tzdata` so slim images have the zone | `test_session_close_ts_ignores_host_time_zone` (UTC, New York, Tokyo; winter and summer) |
+| §4.3 free-tier budget | Each request is timestamped (`_note_request`). EOD passes wait until the minute window has 2 free slots (`_budget_wait`) and honour the 429 backoff. The log reports the real next delay | `test_free_tier_budget_after_holiday_start`, `test_eod_rate_limit_backoff_is_honoured` |
+| §4.4 `classify` | `BadResponse` is classified from its parsed body fields only. The `"429"` substring test applies only to non-`BadResponse` errors (`MaxRetryError`) | `test_classify_ignores_429_inside_request_id` |
+| §4.5 re-add resets price | `GBMSimulator._last` keeps the price across removal (priority: last > initial > seed). The adapter keeps `_reference`, so daily change % holds | `test_readd_resumes_price_and_reference`, `test_readd_resumes_last_price_over_initial_and_seed` |
+| §4.6 shutdown hang | **Verified, and worse than suspected:** with one SSE connection open, SIGTERM did not stop uvicorn at all (still running after 8s). With `--timeout-graceful-shutdown 2` it exited in 2.2s. The flag is now specified in `PLAN.md` §11, `MARKET_DATA_DESIGN.md` §11.2 and `backend/CLAUDE.md`, for whoever writes `main.py` and the Dockerfile | Manual probe. Belongs in the E2E suite once the container exists |
+| §4.7a | `massive>=2.2,<3`. `uv.lock` regenerated | — |
+| §4.7b | `rich` moved to the `dev` extra. The demo command is now `uv run --extra dev market_data_demo.py` | Demo smoke-run |
+| §4.7c | `_refresh_eod` no longer re-flags `_ref_pending` after a roll-forward. One code path, one request | `test_eod_new_session_rolls_forward_without_extra_request` |
+| §4.7d | `_last_update` is set only when a poll wrote something | `test_last_update_only_when_something_was_written` |
+| §4.7e | The `add_ticker` docstring says callers must `validate_ticker` first | — |
+| §4.7f | `GBMSimulator.add_tickers()`. `start()` rebuilds Cholesky once | `test_start_rebuilds_cholesky_once`, `test_add_tickers_batches_and_is_idempotent` |
+| §4.7g | `price_events` lets `CancelledError` propagate | `test_cancellation_propagates` (was `test_cancellation_ends_quietly`) |
+| §4.7h | The env table in `MARKET_INTERFACE.md` §9 notes the 60s floor | — |
+| §4.7i | Removed the redundant class marker. The two weak tests now assert what their names say | `test_task_stays_alive_across_ticks`, `test_custom_event_probability_reaches_the_model` |
+| §4.7j | Deprecated `event_loop_policy` fixture removed | Suite passes with `-W error` |
+| §5.1 | EOD mode through the real `_run()` loop: empty first load → recovery → reference pass → refreshes | `test_eod_mode_through_the_real_loop` |
+| §5.2 | Real ASGI request through FastAPI: status, media type, all three headers, first frames, lazy cache getter | `test_stream.py::test_http_endpoint_end_to_end` |
+| §5.3 | The conformance fixture polls Massive every 10ms. The test first proves writes happen, then that they stop. **Mutation-checked:** with `stop()` stubbed to a no-op, both `[simulator]` and `[massive]` fail | `test_conformance.py::test_stop_idempotent_and_halts_writes` |
+
+Docs updated to match: `MARKET_INTERFACE.md` (§3 rounding, §6.2 pacing, §9 env, §11 SSE),
+`MARKET_SIMULATOR.md` §5 (re-add priority), `MARKET_DATA_DESIGN.md` (post-review note,
+§3, §11.2), `MARKET_DATA_SUMMARY.md`, `PLAN.md` §11, `backend/CLAUDE.md`, `README.md`.
+
+**For the app-layer agents:** §6 above still applies. The trade route's 409 check can now be
+`price is None`, because the cache can no longer hold a zero price. The `<= 0` guard is no
+longer needed, but it does no harm.

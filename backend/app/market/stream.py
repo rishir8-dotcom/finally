@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import time
 from collections.abc import AsyncGenerator, Callable
 
@@ -18,8 +17,6 @@ from fastapi import APIRouter, Request
 from fastapi.responses import StreamingResponse
 
 from .cache import PriceCache
-
-logger = logging.getLogger(__name__)
 
 SSE_HEADERS = {"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"}
 
@@ -54,17 +51,17 @@ async def price_events(
     yield "retry: 1000\n\n"
     last_version = -1
     last_sent = time.monotonic()
-    try:
-        while not await request.is_disconnected():
-            version = cache.version
-            if version != last_version:
-                last_version = version
-                payload = {t: u.to_dict() for t, u in cache.get_all().items()}
-                yield f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
-                last_sent = time.monotonic()
-            elif time.monotonic() - last_sent >= heartbeat:
-                yield ": ping\n\n"
-                last_sent = time.monotonic()
-            await asyncio.sleep(interval)
-    except asyncio.CancelledError:
-        pass  # server shutdown / client gone
+    # Ends when the client disconnects, or by cancellation (CancelledError propagates).
+    # uvicorn waits for open streams before shutting down, and an SSE stream never ends
+    # by itself: run it with --timeout-graceful-shutdown (MARKET_DATA_DESIGN.md §11.2).
+    while not await request.is_disconnected():
+        version = cache.version
+        if version != last_version:
+            last_version = version
+            payload = {t: u.to_dict() for t, u in cache.get_all().items()}
+            yield f"data: {json.dumps(payload, separators=(',', ':'))}\n\n"
+            last_sent = time.monotonic()
+        elif time.monotonic() - last_sent >= heartbeat:
+            yield ": ping\n\n"
+            last_sent = time.monotonic()
+        await asyncio.sleep(interval)

@@ -2,11 +2,26 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Literal
 
 Direction = Literal["up", "down", "flat"]
+
+
+def round_price(price: float) -> float:
+    """Cents at $1 and above; 4 significant figures below $1.
+
+    Plain 2dp rounding turns a $0.004 stock into $0.00 (a free fill) and a
+    $0.0149 one into $0.01 (a 33% error). Raises ValueError for a price that
+    isn't a positive finite number: a price of zero must never reach the cache.
+    """
+    if not (isinstance(price, int | float) and math.isfinite(price) and price > 0):
+        raise ValueError(f"price must be a positive finite number, got {price!r}")
+    if price >= 1.0:
+        return round(price, 2)
+    return float(f"{price:.4g}")
 
 
 @dataclass(frozen=True, slots=True)

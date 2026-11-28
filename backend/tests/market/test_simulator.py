@@ -240,3 +240,20 @@ def test_no_shocks_when_probability_zero():
         before = sim._prices["TSLA"]
         sim.step()
         assert abs(sim._prices["TSLA"] / before - 1) < 0.01
+
+
+def test_readd_resumes_last_price_over_initial_and_seed():
+    sim = GBMSimulator(["AAPL"], initial_prices={"AAPL": 201.0}, rng=np.random.default_rng(4))
+    for _ in range(100):
+        sim.step()
+    last = sim._prices["AAPL"]
+    sim.remove_ticker("AAPL")
+    sim.add_ticker("AAPL")
+    assert sim._prices["AAPL"] == last  # not 201.0 (initial) and not 190.0 (seed)
+
+
+def test_add_tickers_batches_and_is_idempotent():
+    sim = GBMSimulator(["AAPL"])
+    sim.add_tickers(["msft", "AAPL", "JPM", " msft"])
+    assert sim.get_tickers() == ["AAPL", "JPM", "MSFT"]
+    assert sim._cholesky.shape == (3, 3)

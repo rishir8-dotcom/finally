@@ -1,5 +1,7 @@
 """Tests for PriceCache."""
 
+import pytest
+
 from app.market.cache import PriceCache
 
 
@@ -150,3 +152,32 @@ class TestReferenceAndVersion:
         with ThreadPoolExecutor(8) as pool:
             list(pool.map(write, range(8)))
         assert cache.version == 8 * 500 and len(cache) == 8
+
+
+# --- price rounding and validation (review §4.1) ------------------------------------
+
+
+def test_sub_cent_price_is_never_zero():
+    cache = PriceCache()
+    assert cache.update("PENNY", 0.004).price == 0.004
+    assert cache.get_price("PENNY") > 0
+    assert cache.update("SUB", 0.0149).price == 0.0149  # was 0.01 (a 33% error)
+    assert cache.update("AAPL", 190.123).price == 190.12  # cents at $1 and above
+
+
+@pytest.mark.parametrize("bad", [0, 0.0, -1.0, float("nan"), float("inf")])
+def test_unpriceable_values_rejected_and_not_stored(bad):
+    cache = PriceCache()
+    cache.update("AAPL", 190.0)
+    v = cache.version
+    with pytest.raises(ValueError):
+        cache.update("AAPL", bad)
+    assert cache.get_price("AAPL") == 190.0 and cache.version == v
+
+
+@pytest.mark.parametrize("bad_ref", [0.0, -5.0, float("nan")])
+def test_bad_reference_is_dropped_not_fatal(bad_ref):
+    cache = PriceCache()
+    cache.update("AAPL", 190.0, reference_price=189.0)
+    u = cache.update("AAPL", 191.0, reference_price=bad_ref)
+    assert (u.price, u.reference_price) == (191.0, 189.0)  # keeps the prior reference
