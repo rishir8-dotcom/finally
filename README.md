@@ -24,7 +24,7 @@ Single Docker container serving everything on port 8000:
 cd backend
 uv sync --extra dev
 
-uv run --extra dev market_data_demo.py   # live terminal dashboard with simulated prices
+uv run --extra dev market_data_demo.py   # live terminal dashboard + self-checks (simulated prices)
 uv run --extra dev pytest -v # run tests
 ```
 
