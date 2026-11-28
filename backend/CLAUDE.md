@@ -96,5 +96,10 @@ contract suite against both sources — add any new source to its parameters.
 ## Demo
 
 ```bash
-uv run --extra dev market_data_demo.py   # Live terminal dashboard (rich is a dev dependency)
+uv run --extra dev market_data_demo.py              # 30s live dashboard + PASS/FAIL checks
+uv run --extra dev market_data_demo.py --plain      # no full-screen UI (CI / logs)
+uv run --extra dev market_data_demo.py --duration 60
 ```
+
+Runs simulator → cache → SSE `price_events()` and draws the dashboard from the SSE frames.
+Adds and later removes PYPL mid-run. Exits 0 only if every check passes.

@@ -1,272 +1,378 @@
-"""FinAlly Market Data Simulator Demo.
+"""FinAlly market data demo: a live terminal dashboard that also checks the pipeline works.
 
-Run with:  uv run market_data_demo.py
+Run from backend/:
 
-Displays a live-updating terminal dashboard of simulated stock prices
-using the GBM simulator and Rich library.
+    uv run --extra dev market_data_demo.py                 # 30s live dashboard
+    uv run --extra dev market_data_demo.py --duration 60
+    uv run --extra dev market_data_demo.py --plain         # no full-screen UI (CI, logs)
+
+It uses only the public `app.market` API, the same way the app will:
+
+    create_market_data_source() -> SimulatorDataSource -> PriceCache -> SSE price_events()
+
+The dashboard is drawn from the SSE frames, not from the cache directly, so what you
+see is what the browser would receive. Partway through, the demo adds a ticker to the
+tracked set (as if the user added it to the watchlist) and later removes it.
+
+When the run ends it prints a session summary and a PASS/FAIL check list. The exit
+code is 0 only if every check passed.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
+import json
+import math
+import sys
 import time
 from collections import deque
+from dataclasses import dataclass, field
 
-from rich.console import Console
-from rich.layout import Layout
+from rich.console import Console, Group
 from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from app.market.cache import PriceCache
+from app.market import PriceCache, create_market_data_source
 from app.market.seed_prices import SEED_PRICES
-from app.market.simulator import SimulatorDataSource
+from app.market.stream import price_events
 
-# Sparkline characters, low to high
+DEFAULT_TICKERS = ["AAPL", "GOOGL", "MSFT", "AMZN", "TSLA", "NVDA", "META", "JPM", "V", "NFLX"]
+EXTRA_TICKER = "PYPL"  # added at 1/3 of the run, removed at 2/3
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
+SPARK_LEN = 40
+EXPECTED_KEYS = {
+    "ticker", "price", "previous_price", "timestamp", "reference_price",
+    "change", "change_percent", "direction", "day_change", "day_change_percent",
+}  # fmt: skip
 
-# Ordered ticker list matching the default watchlist
-TICKERS = ["AAPL", "GOOGL", "MSFT", "AMZN", "TSLA", "NVDA", "META", "JPM", "V", "NFLX"]
 
-DURATION = 60  # seconds
+# --------------------------------------------------------------------------- SSE client
 
 
-def sparkline(values: list[float]) -> str:
-    """Render a sequence of values as a unicode sparkline."""
+class FakeRequest:
+    """Just enough of a Starlette Request for price_events(): it only asks if we left."""
+
+    def __init__(self) -> None:
+        self.disconnected = False
+
+    async def is_disconnected(self) -> bool:
+        return self.disconnected
+
+
+@dataclass
+class ClientState:
+    """What a browser would hold: the latest SSE snapshot plus local history."""
+
+    snapshot: dict[str, dict] = field(default_factory=dict)
+    history: dict[str, deque] = field(default_factory=dict)
+    frames: int = 0
+    frame_times: list[float] = field(default_factory=list)
+    retry_seen: bool = False
+    bad_frames: list[str] = field(default_factory=list)
+    events: deque = field(default_factory=lambda: deque(maxlen=6))
+
+    def apply(self, frame: str) -> None:
+        if frame.startswith("retry:"):
+            self.retry_seen = True
+            return
+        if not frame.startswith("data: "):
+            return  # ": ping" heartbeat
+        payload = json.loads(frame[len("data: ") :])
+        self.frames += 1
+        self.frame_times.append(time.monotonic())
+        self.snapshot = payload  # clients replace, not merge
+        for ticker, u in payload.items():
+            if set(u) != EXPECTED_KEYS or not (math.isfinite(u["price"]) and u["price"] > 0):
+                self.bad_frames.append(f"{ticker}: {u}")
+            hist = self.history.setdefault(ticker, deque(maxlen=SPARK_LEN))
+            if not hist or hist[-1] != u["price"]:
+                hist.append(u["price"])
+            if abs(u["change_percent"]) >= 1.0:  # simulator "event": a sudden 2-5% move
+                self.log(
+                    f"{'▲' if u['direction'] == 'up' else '▼'} {ticker} "
+                    f"{u['change_percent']:+.2f}% → ${u['price']:,.2f}",
+                    "green" if u["direction"] == "up" else "red",
+                )
+
+    def log(self, message: str, style: str = "bright_white") -> None:
+        self.events.appendleft((time.strftime("%H:%M:%S"), message, style))
+
+
+async def consume_sse(cache: PriceCache, request: FakeRequest, state: ClientState) -> None:
+    """Read the real SSE generator the way EventSource would."""
+    async for frame in price_events(cache, request, interval=0.5):
+        state.apply(frame.rstrip("\n"))
+
+
+# --------------------------------------------------------------------------- rendering
+
+
+def sparkline(values) -> str:
+    values = list(values)
     if len(values) < 2:
         return ""
     lo, hi = min(values), max(values)
-    spread = hi - lo
-    if spread == 0:
+    if hi == lo:
         return SPARK_CHARS[3] * len(values)
     n = len(SPARK_CHARS) - 1
-    return "".join(SPARK_CHARS[int((v - lo) / spread * n)] for v in values)
+    return "".join(SPARK_CHARS[round((v - lo) / (hi - lo) * n)] for v in values)
 
 
-def format_price(price: float) -> str:
-    """Format a price with comma separator."""
-    if price >= 1000:
-        return f"{price:,.2f}"
-    return f"{price:.2f}"
+def signed(value: float | None, fmt: str, suffix: str = "") -> Text:
+    if value is None:
+        return Text("—", style="bright_black")
+    style = "green" if value > 0 else "red" if value < 0 else "bright_black"
+    return Text(f"{value:{fmt}}{suffix}", style=style)
 
 
-def build_table(
-    cache: PriceCache,
-    history: dict[str, deque],
-    elapsed: float,
-) -> Table:
-    """Build the price table."""
-    table = Table(
-        title=None,
-        expand=True,
-        border_style="bright_black",
-        header_style="bold bright_white",
-        pad_edge=True,
-        padding=(0, 1),
+def render(state: ClientState, source, elapsed: float, duration: float) -> Group:
+    status = source.status()
+    badge = Text(
+        f" {status.mode.upper()} ",
+        style="bold black on green" if status.healthy else "bold white on red",
     )
-    table.add_column("Ticker", style="bold bright_white", width=8)
-    table.add_column("Price", justify="right", width=10)
-    table.add_column("Change", justify="right", width=9)
-    table.add_column("Chg %", justify="right", width=8)
-    table.add_column("", width=3)  # arrow
-    table.add_column("Sparkline", width=42, no_wrap=True)
-
-    for ticker in TICKERS:
-        update = cache.get(ticker)
-        if update is None:
-            table.add_row(ticker, "---", "---", "---", "", "")
-            continue
-
-        # Direction styling
-        if update.direction == "up":
-            color = "green"
-            arrow = "[bold green]\u25b2[/]"
-        elif update.direction == "down":
-            color = "red"
-            arrow = "[bold red]\u25bc[/]"
-        else:
-            color = "bright_black"
-            arrow = "[bright_black]\u2500[/]"
-
-        price_str = f"[{color}]${format_price(update.price)}[/]"
-        change_str = f"[{color}]{update.change:+.2f}[/]"
-        pct_str = f"[{color}]{update.change_percent:+.2f}%[/]"
-
-        # Sparkline from history
-        vals = list(history.get(ticker, []))
-        spark_str = f"[bright_cyan]{sparkline(vals)}[/]" if len(vals) > 1 else ""
-
-        table.add_row(ticker, price_str, change_str, pct_str, arrow, spark_str)
-
-    return table
-
-
-def build_event_log(events: deque) -> Panel:
-    """Build the event log panel."""
-    text = Text()
-    for evt in events:
-        text.append(evt)
-        text.append("\n")
-    if not events:
-        text.append("Watching for notable moves (>1% change)...", style="bright_black italic")
-    return Panel(
-        text,
-        title="[bold bright_yellow]Recent Events[/]",
-        border_style="bright_black",
-        height=8,
+    header = Text.assemble(
+        ("FinAlly ", "bold #ecad0a"),
+        ("Market Data Demo  ", "bold bright_white"),
+        badge,
+        (f"  {elapsed:4.1f}s / {duration:.0f}s", "bright_cyan"),
+        (f"  ·  {len(state.snapshot)} tickers  ·  {state.frames} SSE frames", "bright_white"),
+        ("  ·  Ctrl+C to stop", "bright_black italic"),
     )
 
+    table = Table(expand=True, border_style="bright_black", header_style="bold bright_white")
+    table.add_column("Ticker", style="bold bright_white", width=7)
+    table.add_column("Price", justify="right", width=11)
+    table.add_column("Tick", justify="right", width=8)
+    table.add_column("", width=2)
+    table.add_column("Day %", justify="right", width=8)
+    table.add_column("Since start of session", no_wrap=True, ratio=1)
 
-def build_dashboard(
-    cache: PriceCache,
-    history: dict[str, deque],
-    events: deque,
-    start_time: float,
-) -> Layout:
-    """Build the full dashboard layout."""
-    elapsed = time.time() - start_time
-    remaining = max(0, DURATION - elapsed)
-
-    layout = Layout()
-    layout.split_column(
-        Layout(name="header", size=3),
-        Layout(name="body"),
-        Layout(name="footer", size=10),
-    )
-
-    # Header
-    header_text = Text.assemble(
-        ("  FinAlly ", "bold bright_yellow"),
-        ("Market Data Simulator", "bold bright_white"),
-        ("  |  ", "bright_black"),
-        (f"{elapsed:5.1f}s elapsed", "bright_cyan"),
-        ("  |  ", "bright_black"),
-        (f"{remaining:4.1f}s remaining", "bright_cyan"),
-        ("  |  ", "bright_black"),
-        (f"{len(cache)} tickers", "bright_white"),
-        ("  |  ", "bright_black"),
-        ("Ctrl+C to exit", "bright_black italic"),
-    )
-    layout["header"].update(Panel(header_text, border_style="bright_yellow"))
-
-    # Body: price table
-    layout["body"].update(
-        Panel(
-            build_table(cache, history, elapsed),
-            title="[bold bright_white]Live Prices[/]",
-            border_style="bright_black",
+    for ticker in sorted(state.snapshot, key=lambda t: (DEFAULT_TICKERS + [t]).index(t)):
+        u = state.snapshot[ticker]
+        arrow = {"up": ("▲", "green"), "down": ("▼", "red")}.get(
+            u["direction"], ("─", "bright_black")
         )
-    )
-
-    # Footer: event log
-    layout["footer"].update(build_event_log(events))
-
-    return layout
-
-
-def print_summary(cache: PriceCache) -> None:
-    """Print final summary comparing to seed prices."""
-    console = Console()
-    console.print()
-    console.print("[bold bright_yellow]  FinAlly[/] [bold]Session Summary[/]")
-    console.print()
-
-    table = Table(border_style="bright_black", header_style="bold bright_white", expand=False)
-    table.add_column("Ticker", style="bold bright_white", width=8)
-    table.add_column("Seed Price", justify="right", width=12)
-    table.add_column("Final Price", justify="right", width=12)
-    table.add_column("Session Change", justify="right", width=14)
-
-    for ticker in TICKERS:
-        seed = SEED_PRICES.get(ticker, 0)
-        update = cache.get(ticker)
-        if update is None:
-            continue
-        final = update.price
-        session_change = ((final - seed) / seed) * 100 if seed else 0
-
-        if session_change > 0:
-            color = "green"
-        elif session_change < 0:
-            color = "red"
-        else:
-            color = "bright_black"
-
+        price_style = {"up": "green", "down": "red"}.get(u["direction"], "bright_white")
         table.add_row(
             ticker,
-            f"${format_price(seed)}",
-            f"[{color}]${format_price(final)}[/]",
-            f"[{color}]{session_change:+.2f}%[/]",
+            Text(f"${u['price']:,.2f}", style=price_style),
+            signed(u["change"], "+.2f"),
+            Text(*arrow),
+            signed(u["day_change_percent"], "+.2f", "%"),
+            Text(sparkline(state.history.get(ticker, [])), style="#209dd7"),
         )
 
-    console.print(table)
-    console.print()
+    log = Text()
+    for stamp, message, style in state.events:
+        log.append(f"{stamp}  ", style="bright_black")
+        log.append(message + "\n", style=style)
+    if not state.events:
+        log.append(
+            "Watching for big moves (≥1% in one tick) and watchlist changes…", "bright_black italic"
+        )
+
+    return Group(
+        Panel(header, border_style="#ecad0a"),
+        Panel(table, title="Live prices (from the SSE stream)", border_style="bright_black"),
+        Panel(log, title="Events", border_style="bright_black", height=8),
+    )
 
 
-async def run() -> None:
-    """Main demo loop."""
+# --------------------------------------------------------------------------- checks
+
+
+@dataclass
+class Check:
+    name: str
+    passed: bool
+    detail: str = ""
+
+
+async def run(duration: float, plain: bool) -> int:
+    console = Console()
+    checks: list[Check] = []
+
     cache = PriceCache()
-    source = SimulatorDataSource(price_cache=cache, update_interval=0.5)
+    source = create_market_data_source(cache, env={})  # no MASSIVE_API_KEY → simulator
 
-    # Per-ticker price history for sparklines
-    history: dict[str, deque] = {t: deque(maxlen=40) for t in TICKERS}
+    checks.append(
+        Check(
+            "Factory picks the simulator without an API key", source.status().source == "simulator"
+        )
+    )
 
-    # Recent event log
-    events: deque = deque(maxlen=12)
+    await source.start(DEFAULT_TICKERS)
+    priced = [t for t in DEFAULT_TICKERS if cache.get_price(t) is not None]
+    checks.append(
+        Check(
+            "All 10 default tickers priced as soon as start() returns",
+            len(priced) == 10,
+            f"{len(priced)}/10",
+        )
+    )
+    seed_ok = all(math.isclose(cache.get_price(t), SEED_PRICES[t], rel_tol=0.01) for t in priced)
+    checks.append(Check("Opening prices match the seed prices", seed_ok))
 
-    await source.start(TICKERS)
-    start_time = time.time()
+    state = ClientState()
+    request = FakeRequest()
+    sse_task = asyncio.create_task(consume_sse(cache, request, state))
 
-    # Seed initial history points
-    for ticker in TICKERS:
-        update = cache.get(ticker)
-        if update:
-            history[ticker].append(update.price)
-
+    added_priced = removed_gone = removed_from_sse = None
+    removed_at = 0.0
+    start = time.monotonic()
+    live = (
+        None
+        if plain
+        else Live(
+            render(state, source, 0, duration), console=console, screen=True, refresh_per_second=8
+        )
+    )
     try:
-        with Live(
-            build_dashboard(cache, history, events, start_time),
-            refresh_per_second=4,
-            screen=True,
-        ) as live:
-            last_version = cache.version
-            while time.time() - start_time < DURATION:
-                await asyncio.sleep(0.25)
+        if live:
+            live.start()
+        last_plain = 0.0
+        while (elapsed := time.monotonic() - start) < duration:
+            await asyncio.sleep(0.1)
 
-                # Check for updates
-                if cache.version == last_version:
-                    continue
-                last_version = cache.version
+            if added_priced is None and elapsed >= duration / 3:
+                await source.set_tickers([*DEFAULT_TICKERS, EXTRA_TICKER])  # watchlist ∪ positions
+                added_priced = cache.get_price(EXTRA_TICKER) is not None
+                state.log(f"+ {EXTRA_TICKER} added to the tracked set", "bold #209dd7")
+            if removed_gone is None and elapsed >= 2 * duration / 3:
+                await source.set_tickers(DEFAULT_TICKERS)
+                removed_gone = EXTRA_TICKER not in cache
+                state.log(f"− {EXTRA_TICKER} removed from the tracked set", "bold #753991")
+                removed_at = time.monotonic()
+            if (
+                removed_gone is not None
+                and removed_from_sse is None
+                and time.monotonic() - removed_at > 1.5
+            ):
+                removed_from_sse = EXTRA_TICKER not in state.snapshot
 
-                # Record history & detect events
-                for ticker in TICKERS:
-                    update = cache.get(ticker)
-                    if update is None:
-                        continue
-                    history[ticker].append(update.price)
-
-                    # Log notable moves
-                    if abs(update.change_percent) > 1.0:
-                        direction = "\u25b2" if update.direction == "up" else "\u25bc"
-                        color = "green" if update.direction == "up" else "red"
-                        timestamp = time.strftime("%H:%M:%S")
-                        events.appendleft(
-                            f"[bright_black]{timestamp}[/]  "
-                            f"[bold {color}]{direction} {ticker}[/]  "
-                            f"[{color}]{update.change_percent:+.2f}%[/]  "
-                            f"${format_price(update.price)}"
-                        )
-
-                live.update(build_dashboard(cache, history, events, start_time))
-
-    except KeyboardInterrupt:
-        pass
+            if live:
+                live.update(render(state, source, elapsed, duration))
+            elif elapsed - last_plain >= 5:
+                last_plain = elapsed
+                aapl = state.snapshot.get("AAPL", {})
+                console.print(
+                    f"[bright_black]{elapsed:5.1f}s[/]  {state.frames} frames  "
+                    f"{len(state.snapshot)} tickers  AAPL ${aapl.get('price', 0):,.2f}"
+                )
+    except (KeyboardInterrupt, asyncio.CancelledError):
+        pass  # Ctrl+C: stop early, still print the summary
     finally:
+        if live:
+            live.stop()
+        request.disconnected = True  # browser tab closed
+        await asyncio.wait_for(sse_task, timeout=2)
+        status_before_stop = source.status()
         await source.stop()
 
-    print_summary(cache)
+    elapsed = time.monotonic() - start
+    version_after_stop = cache.version
+    await asyncio.sleep(1.2)
+    checks.append(Check("No cache writes after stop()", cache.version == version_after_stop))
+
+    checks.append(
+        Check(
+            "Source reports healthy, simulated mode",
+            status_before_stop.healthy and status_before_stop.mode == "simulated",
+            f"mode={status_before_stop.mode}",
+        )
+    )
+    checks.append(Check("SSE stream opened with a retry: directive", state.retry_seen))
+
+    gaps = [b - a for a, b in zip(state.frame_times, state.frame_times[1:])]
+    avg_gap = sum(gaps) / len(gaps) if gaps else math.inf
+    checks.append(
+        Check(
+            "SSE frames arrive about every 500ms",
+            0.4 <= avg_gap <= 0.8,
+            f"avg {avg_gap * 1000:.0f}ms over {state.frames} frames",
+        )
+    )
+    checks.append(
+        Check(
+            "Every frame has the full PriceUpdate shape and a valid price",
+            not state.bad_frames and state.frames > 0,
+            f"{len(state.bad_frames)} bad" if state.bad_frames else "",
+        )
+    )
+    moved = [t for t in DEFAULT_TICKERS if len(set(state.history.get(t, []))) >= 3]
+    checks.append(Check("Every ticker's price moved", len(moved) == 10, f"{len(moved)}/10"))
+    final = {t: cache.get(t) for t in DEFAULT_TICKERS}
+    refs_ok = all(u and u.reference_price == SEED_PRICES[t] for t, u in final.items())
+    checks.append(Check("Day change is measured from the session open", refs_ok))
+
+    if added_priced is None:
+        checks.append(Check("Adding / removing a ticker (run was too short to test)", False))
+    else:
+        checks.append(Check(f"Added ticker {EXTRA_TICKER} is priced immediately", added_priced))
+        checks.append(Check(f"Removed ticker {EXTRA_TICKER} leaves the cache", bool(removed_gone)))
+        checks.append(
+            Check(f"Removed ticker {EXTRA_TICKER} leaves the SSE snapshot", bool(removed_from_sse))
+        )
+
+    # ---- summary
+    console.print()
+    console.print(f"[bold #ecad0a]FinAlly[/] [bold]session summary[/] ({elapsed:.1f}s)")
+    summary = Table(border_style="bright_black", header_style="bold bright_white")
+    summary.add_column("Ticker", style="bold")
+    summary.add_column("Open", justify="right")
+    summary.add_column("Close", justify="right")
+    summary.add_column("Change", justify="right")
+    summary.add_column("Range", justify="right")
+    for t, u in final.items():
+        hist = state.history.get(t) or [u.price]
+        summary.add_row(
+            t,
+            f"${SEED_PRICES[t]:,.2f}",
+            f"${u.price:,.2f}",
+            signed(u.day_change_percent, "+.2f", "%"),
+            f"${min(hist):,.2f} – ${max(hist):,.2f}",
+        )
+    console.print(summary)
+
+    results = Table(border_style="bright_black", header_style="bold bright_white", title="Checks")
+    results.add_column("", width=4)
+    results.add_column("Check")
+    results.add_column("Detail", style="bright_black")
+    for c in checks:
+        results.add_row(
+            Text("PASS", "bold green") if c.passed else Text("FAIL", "bold red"), c.name, c.detail
+        )
+    console.print(results)
+
+    failed = [c for c in checks if not c.passed]
+    if failed:
+        console.print(f"[bold red]{len(failed)} of {len(checks)} checks failed.[/]")
+        return 1
+    console.print(
+        f"[bold green]All {len(checks)} checks passed. The market data pipeline works.[/]"
+    )
+    return 0
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument(
+        "--duration", type=float, default=30, help="seconds to run (default 30, minimum 6)"
+    )
+    parser.add_argument(
+        "--plain", action="store_true", help="print progress lines instead of the full-screen UI"
+    )
+    args = parser.parse_args()
+    plain = args.plain or not sys.stdout.isatty()
+    try:
+        sys.exit(asyncio.run(run(max(args.duration, 6), plain)))
+    except KeyboardInterrupt:
+        sys.exit(130)
 
 
 if __name__ == "__main__":
-    asyncio.run(run())
+    main()
