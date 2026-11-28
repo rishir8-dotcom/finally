@@ -15,7 +15,7 @@ Single Docker container serving everything on port 8000:
 - **Frontend**: Next.js (static export) with TypeScript and Tailwind CSS
 - **Backend**: FastAPI (Python/uv) with SSE streaming
 - **Database**: SQLite with lazy initialization
-- **AI**: Anthropic API (Claude Sonnet 5) with structured outputs
+- **AI**: Anthropic API (Claude Sonnet 5.5) with structured outputs
 - **Market data**: Built-in GBM simulator (default) or Massive API (optional)
 
 ## Backend Quick Start
