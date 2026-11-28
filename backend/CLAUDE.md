@@ -9,40 +9,72 @@ uv sync --extra dev   # Install all dependencies including test/lint tools
 
 ## Market Data API
 
-The market data subsystem lives in `app/market/`. Use these imports:
+The market data subsystem lives in `app/market/` and knows nothing about the DB.
+App code imports only from the package root:
 
 ```python
-from app.market import PriceCache, PriceUpdate, MarketDataSource, create_market_data_source
+from app.market import (
+    PriceCache, PriceUpdate, MarketDataSource, SourceStatus,
+    create_market_data_source, create_stream_router,
+    normalize_ticker, is_well_formed,
+)
 ```
+
+Full design: `planning/MARKET_DATA_DESIGN.md` (contract in `planning/MARKET_INTERFACE.md`).
 
 ### Core Types
 
-- **`PriceUpdate`** — Immutable dataclass: `ticker`, `price`, `previous_price`, `timestamp`, plus properties `change`, `change_percent`, `direction` ("up"/"down"/"flat"), and `to_dict()` for JSON serialization.
+- **`PriceUpdate`** — Frozen dataclass: `ticker`, `price`, `previous_price` (previous tick),
+  `timestamp` (Unix seconds), `reference_price` (previous session close, may be `None`).
+  Properties: `change`, `change_percent`, `direction` ("up"/"down"/"flat") — tick-over-tick,
+  drive the flash; `day_change`, `day_change_percent` — vs. reference, `None` if unknown,
+  drive "daily change %". `to_dict()` is the exact SSE/REST shape.
 
-- **`PriceCache`** — Thread-safe in-memory store. Key methods:
-  - `update(ticker, price, timestamp=None) -> PriceUpdate`
-  - `get(ticker) -> PriceUpdate | None`
-  - `get_price(ticker) -> float | None`
-  - `get_all() -> dict[str, PriceUpdate]`
-  - `remove(ticker)`
-  - `version` property — monotonic counter, increments on every update (for SSE change detection)
+- **`PriceCache`** — Thread-safe in-memory store; rounds prices to 2dp.
+  - `update(ticker, price, *, timestamp=None, reference_price=None) -> PriceUpdate`
+    — omitting `reference_price` keeps the prior entry's reference
+  - `get(ticker)`, `get_price(ticker)` (→ `None` if unpriced), `get_all()`, `remove(ticker)`
+  - `version` — bumps on every update and every effective remove (SSE change detection)
+  - `len(cache)`, `ticker in cache`
 
-- **`MarketDataSource`** — Abstract interface implemented by `SimulatorDataSource` and `MassiveDataSource`. Lifecycle: `start(tickers)` -> `add_ticker()` / `remove_ticker()` -> `stop()`.
+- **`MarketDataSource`** — ABC implemented by `SimulatorDataSource` and `MassiveDataSource`.
+  - `await start(tickers)` — cache is populated before it returns
+  - `await add_ticker(t)` / `await remove_ticker(t)` / `await set_tickers(iterable)` — normalize
+    (`strip().upper()`) and are idempotent; `set_tickers` reconciles to exactly that set
+  - `get_tickers()` — sorted copy
+  - `await validate_ticker(t)` — never raises; simulator: well-formed; Massive: really exists
+  - `status() -> SourceStatus(source, mode, healthy, last_update, detail)` — for `/api/health`
+    and the header badge (`mode`: simulated / realtime / delayed / eod / starting)
+  - `await stop()` — idempotent, no cache writes afterwards
 
-- **`create_market_data_source(cache)`** — Factory. Returns `MassiveDataSource` if `MASSIVE_API_KEY` is set, otherwise `SimulatorDataSource`.
+- **`create_market_data_source(cache, env=None, *, initial_prices=None)`** — Returns an
+  unstarted source; no I/O. `MASSIVE_API_KEY` set → Massive, else simulator. Pass
+  `initial_prices={ticker: last_fill}` for held positions so P&L doesn't jump on restart.
+  Optional env: `MASSIVE_POLL_INTERVAL`, `MASSIVE_EOD_REFRESH`, `MASSIVE_REALTIME`.
+
+### Tracked tickers
+
+Tracked set = watchlist ∪ open positions (`PLAN.md` §6). After every watchlist change or
+trade, call `await source.set_tickers(watchlist | positions)`; keep that rule in one
+app-layer helper (see `MARKET_DATA_DESIGN.md` §11).
 
 ### SSE Streaming
 
 ```python
-from app.market import create_stream_router
-
-router = create_stream_router(price_cache)  # Returns FastAPI APIRouter
-# Endpoint: GET /api/stream/prices (text/event-stream)
+app.include_router(create_stream_router(lambda: app.state.price_cache))
+# GET /api/stream/prices (text/event-stream)
 ```
+
+Takes a cache *getter* so the lifespan can create the cache after the router is mounted.
+Sends `retry: 1000`, then a full `{ticker: PriceUpdate.to_dict()}` snapshot whenever the
+cache version changes (checked every 500ms), `: ping` after 15s idle, and `data: {}` when
+the cache is empty. Clients replace their state with each frame rather than merging.
 
 ### Seed Data
 
-Default tickers: AAPL, GOOGL, MSFT, AMZN, TSLA, NVDA, META, JPM, V, NFLX. Seed prices and per-ticker volatility/drift params are in `app/market/seed_prices.py`.
+Default tickers: AAPL, GOOGL, MSFT, AMZN, TSLA, NVDA, META, JPM, V, NFLX. Seed prices,
+per-ticker volatility/drift and correlation groups are in `app/market/seed_prices.py`.
+Unknown tickers get a deterministic crc32-derived seed price ($50–$300).
 
 ## Running Tests
 
@@ -51,6 +83,10 @@ uv run --extra dev pytest -v              # All tests
 uv run --extra dev pytest --cov=app       # With coverage
 uv run --extra dev ruff check app/ tests/ # Lint
 ```
+
+Massive tests use `tests/market/fakes.py` (`FakeRESTClient` built from real `massive`
+models). Never `MagicMock` a massive model. `tests/market/test_conformance.py` runs one
+contract suite against both sources — add any new source to its parameters.
 
 ## Demo
 

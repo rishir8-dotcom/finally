@@ -1,6 +1,9 @@
-"""Seed prices and per-ticker parameters for the market simulator."""
+"""Tuning tables for the market simulator. Math lives in simulator.py."""
 
-# Realistic starting prices for the default watchlist (as of project creation)
+from __future__ import annotations
+
+import zlib
+
 SEED_PRICES: dict[str, float] = {
     "AAPL": 190.00,
     "GOOGL": 175.00,
@@ -14,34 +17,49 @@ SEED_PRICES: dict[str, float] = {
     "NFLX": 600.00,
 }
 
-# Per-ticker GBM parameters
-# sigma: annualized volatility (higher = more price movement)
-# mu: annualized drift / expected return
+# sigma = annualized volatility (the main visual dial); mu = annualized drift
 TICKER_PARAMS: dict[str, dict[str, float]] = {
     "AAPL": {"sigma": 0.22, "mu": 0.05},
     "GOOGL": {"sigma": 0.25, "mu": 0.05},
     "MSFT": {"sigma": 0.20, "mu": 0.05},
     "AMZN": {"sigma": 0.28, "mu": 0.05},
-    "TSLA": {"sigma": 0.50, "mu": 0.03},  # High volatility
-    "NVDA": {"sigma": 0.40, "mu": 0.08},  # High volatility, strong drift
+    "TSLA": {"sigma": 0.50, "mu": 0.03},
+    "NVDA": {"sigma": 0.40, "mu": 0.08},
     "META": {"sigma": 0.30, "mu": 0.05},
-    "JPM": {"sigma": 0.18, "mu": 0.04},  # Low volatility (bank)
-    "V": {"sigma": 0.17, "mu": 0.04},  # Low volatility (payments)
+    "JPM": {"sigma": 0.18, "mu": 0.04},
+    "V": {"sigma": 0.17, "mu": 0.04},
     "NFLX": {"sigma": 0.35, "mu": 0.05},
 }
-
-# Default parameters for tickers not in the list above (dynamically added)
 DEFAULT_PARAMS: dict[str, float] = {"sigma": 0.25, "mu": 0.05}
 
-# Correlation groups for the simulator's Cholesky decomposition
-# Tickers in the same group have higher intra-group correlation
-CORRELATION_GROUPS: dict[str, set[str]] = {
-    "tech": {"AAPL", "GOOGL", "MSFT", "AMZN", "META", "NVDA", "NFLX"},
-    "finance": {"JPM", "V"},
+# Each ticker in at most one group. TSLA intentionally ungrouped ("does its own thing").
+CORRELATION_GROUPS: dict[str, frozenset[str]] = {
+    "tech": frozenset({"AAPL", "GOOGL", "MSFT", "AMZN", "META", "NVDA", "NFLX"}),
+    "finance": frozenset({"JPM", "V"}),
 }
+INTRA_GROUP_CORR: dict[str, float] = {"tech": 0.6, "finance": 0.5}
+CROSS_GROUP_CORR = 0.3  # any pair not in the same group, incl. unknown tickers
 
-# Correlation coefficients
-INTRA_TECH_CORR = 0.6  # Tech stocks move together
-INTRA_FINANCE_CORR = 0.5  # Finance stocks move together
-CROSS_GROUP_CORR = 0.3  # Between sectors / unknown tickers
-TSLA_CORR = 0.3  # TSLA does its own thing
+# Invariant (keeps the correlation matrix positive definite for ANY ticker mix):
+assert 0.0 <= CROSS_GROUP_CORR <= min(INTRA_GROUP_CORR.values()) < 1.0
+assert sum(len(g) for g in CORRELATION_GROUPS.values()) == len(
+    frozenset().union(*CORRELATION_GROUPS.values())
+), "a ticker may belong to at most one correlation group"
+
+_GROUP_OF: dict[str, str] = {t: g for g, members in CORRELATION_GROUPS.items() for t in members}
+
+
+def group_of(ticker: str) -> str | None:
+    return _GROUP_OF.get(ticker)
+
+
+def params_for(ticker: str) -> dict[str, float]:
+    return dict(TICKER_PARAMS.get(ticker, DEFAULT_PARAMS))
+
+
+def seed_price_for(ticker: str) -> float:
+    """Known seed, else a price derived from the symbol: stable across processes."""
+    if ticker in SEED_PRICES:
+        return SEED_PRICES[ticker]
+    # crc32 is stable across runs (builtin hash() is salted per process)
+    return round(50.0 + (zlib.crc32(ticker.encode()) % 25_000) / 100, 2)  # $50.00–$299.99

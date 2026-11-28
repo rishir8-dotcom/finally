@@ -1,6 +1,17 @@
 """Tests for GBMSimulator."""
 
-from app.market.seed_prices import SEED_PRICES
+import math
+import subprocess
+import sys
+
+import numpy as np
+
+from app.market.seed_prices import (
+    CROSS_GROUP_CORR,
+    INTRA_GROUP_CORR,
+    SEED_PRICES,
+    seed_price_for,
+)
 from app.market.simulator import GBMSimulator
 
 
@@ -52,8 +63,8 @@ class TestGBMSimulator:
         sim = GBMSimulator(tickers=["AAPL"])
         sim.remove_ticker("NOPE")  # Should not raise
 
-    def test_unknown_ticker_gets_random_seed_price(self):
-        """Test that unknown tickers get random seed prices."""
+    def test_unknown_ticker_gets_derived_seed_price(self):
+        """Test that unknown tickers get a deterministic seed price in range."""
         sim = GBMSimulator(tickers=["ZZZZ"])
         price = sim.get_price("ZZZZ")
         assert price is not None
@@ -126,6 +137,106 @@ class TestGBMSimulator:
         result = sim.step()
         price_str = str(result["AAPL"])
         # Check that we have at most 2 decimal places
-        if '.' in price_str:
-            decimal_part = price_str.split('.')[1]
+        if "." in price_str:
+            decimal_part = price_str.split(".")[1]
             assert len(decimal_part) <= 2
+
+
+# --- statistical and determinism properties (MARKET_SIMULATOR.md §8) ---------------
+
+
+def test_sigma_calibration():
+    sim = GBMSimulator(["AAPL"], event_probability=0.0, rng=np.random.default_rng(7))
+    prices = [sim._prices["AAPL"]]
+    for _ in range(20_000):
+        sim.step()
+        prices.append(sim._prices["AAPL"])
+    r = np.diff(np.log(prices))
+    assert abs(r.std() / math.sqrt(sim._dt) - 0.22) / 0.22 < 0.10
+
+
+def test_correlation_structure():
+    tick = ["AAPL", "MSFT", "JPM", "V", "TSLA"]
+    sim = GBMSimulator(tick, event_probability=0.0, rng=np.random.default_rng(3))
+    hist = {t: [sim._prices[t]] for t in tick}
+    for _ in range(20_000):
+        sim.step()
+        for t in tick:
+            hist[t].append(sim._prices[t])
+    r = {t: np.diff(np.log(hist[t])) for t in tick}
+
+    def rho(a, b):
+        return np.corrcoef(r[a], r[b])[0, 1]
+
+    assert abs(rho("AAPL", "MSFT") - INTRA_GROUP_CORR["tech"]) < 0.05
+    assert abs(rho("JPM", "V") - INTRA_GROUP_CORR["finance"]) < 0.05
+    assert abs(rho("TSLA", "AAPL") - CROSS_GROUP_CORR) < 0.05
+
+
+def test_positive_definite_for_random_mixes():
+    rng = np.random.default_rng(0)
+    pool = list(SEED_PRICES) + [f"U{i}" for i in range(60)]
+    for _ in range(200):
+        tick = list(rng.choice(pool, size=rng.integers(2, 61), replace=False))
+        sim = GBMSimulator(tick)
+        assert sim._cholesky is not None
+        chol = sim._cholesky
+        assert np.linalg.eigvalsh(chol @ chol.T).min() >= 0.39
+
+
+def test_cholesky_failure_falls_back_to_independent(monkeypatch):
+    def boom(_):
+        raise np.linalg.LinAlgError("not PD")
+
+    monkeypatch.setattr(np.linalg, "cholesky", boom)
+    sim = GBMSimulator(["AAPL", "MSFT"])
+    assert sim._cholesky is None
+    assert set(sim.step()) == {"AAPL", "MSFT"}
+
+
+def test_same_seed_same_path():
+    a = GBMSimulator(["AAPL", "TSLA"], rng=np.random.default_rng(5))
+    b = GBMSimulator(["AAPL", "TSLA"], rng=np.random.default_rng(5))
+    assert [a.step() for _ in range(100)] == [b.step() for _ in range(100)]
+
+
+def test_seed_price_stable_across_processes():
+    code = "from app.market.seed_prices import seed_price_for; print(seed_price_for('PYPL'))"
+    outs = {subprocess.check_output([sys.executable, "-c", code], text=True) for _ in range(2)}
+    assert len(outs) == 1 and 50 <= seed_price_for("PYPL") < 300
+    assert float(outs.pop()) == seed_price_for("PYPL")
+
+
+def test_initial_prices_override_only_given():
+    sim = GBMSimulator(["AAPL", "MSFT"], initial_prices={"aapl": 201.0, "MSFT": 0})
+    assert sim.get_price("AAPL") == 201.0 and sim.get_price("MSFT") == SEED_PRICES["MSFT"]
+
+
+def test_tickers_normalized():
+    sim = GBMSimulator([" aapl", "AAPL"])
+    sim.add_ticker("msft ")
+    assert sim.get_tickers() == ["AAPL", "MSFT"]
+    sim.remove_ticker(" Msft")
+    assert sim.get_tickers() == ["AAPL"]
+
+
+def test_state_keeps_full_precision():
+    sim = GBMSimulator(["AAPL"], rng=np.random.default_rng(2))
+    out = sim.step()
+    assert out["AAPL"] == round(sim._prices["AAPL"], 2)
+    assert sim._prices["AAPL"] != out["AAPL"]  # internal state not rounded
+
+
+def test_shock_every_tick_when_probability_one():
+    sim = GBMSimulator(["V"], event_probability=1.0, rng=np.random.default_rng(1))
+    before = sim._prices["V"]
+    sim.step()
+    assert 0.019 < abs(sim._prices["V"] / before - 1) < 0.051
+
+
+def test_no_shocks_when_probability_zero():
+    sim = GBMSimulator(["TSLA"], event_probability=0.0, rng=np.random.default_rng(1))
+    for _ in range(1000):
+        before = sim._prices["TSLA"]
+        sim.step()
+        assert abs(sim._prices["TSLA"] / before - 1) < 0.01
