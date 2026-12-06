@@ -24,6 +24,20 @@ class LLMError(Exception):
     """The LLM call failed or produced no usable structured output."""
 
 
+class LLMNotConfiguredError(LLMError):
+    """No usable credentials. str(e) is the complete user-facing message."""
+
+
+NOT_CONFIGURED_MESSAGE = (
+    "AI chat is not configured: set ANTHROPIC_API_KEY in .env (or LLM_MOCK=true for mock "
+    "responses), then restart. No trades or watchlist changes were made."
+)
+INVALID_KEY_MESSAGE = (
+    "AI chat could not authenticate: check ANTHROPIC_API_KEY in .env, then restart. "
+    "No trades or watchlist changes were made."
+)
+
+
 class LLMClient(Protocol):
     async def respond(self, system: str, messages: list[dict[str, Any]]) -> ChatResponse: ...
 
@@ -49,8 +63,16 @@ class AnthropicLLM:
                 output_format=ChatResponse,
                 output_config={"effort": "low"},
             )
+        except anthropic.AuthenticationError as e:
+            raise LLMNotConfiguredError(INVALID_KEY_MESSAGE) from e
         except anthropic.APIConnectionError as e:
             raise LLMError(f"could not reach the AI service ({type(e).__name__})") from e
+        except TypeError as e:
+            # The SDK raises TypeError("Could not resolve authentication method ...") when no
+            # API key / auth token / `ant auth login` profile is available.
+            if "authentication" in str(e).lower():
+                raise LLMNotConfiguredError(NOT_CONFIGURED_MESSAGE) from e
+            raise LLMError(f"unexpected AI error ({type(e).__name__})") from e
         except anthropic.RateLimitError as e:
             raise LLMError("the AI service is rate limited") from e
         except anthropic.APIStatusError as e:

@@ -6,7 +6,14 @@ import pytest
 
 from app.llm import AnthropicLLM, ChatResponse, LLMError, mock_response
 from app.llm.chat import history_to_messages
-from app.llm.client import MAX_TOKENS, MOCK_ACTION_MESSAGE, MOCK_HELLO_MESSAGE, MODEL
+from app.llm.client import (
+    MAX_TOKENS,
+    MOCK_ACTION_MESSAGE,
+    MOCK_HELLO_MESSAGE,
+    MODEL,
+    NOT_CONFIGURED_MESSAGE,
+    LLMNotConfiguredError,
+)
 
 # -- mock parser -----------------------------------------------------------------------
 
@@ -178,6 +185,30 @@ async def test_anthropic_malformed_output_is_failure():
     llm, _ = adapter(SimpleNamespace(stop_reason="end_turn", parsed_output=None))
     with pytest.raises(LLMError):
         await llm.respond("sys", [])
+
+
+async def test_missing_credentials_gives_setup_message(make_client):
+    sdk_error = TypeError(
+        '"Could not resolve authentication method. Expected one of api_key, auth_token, '
+        'or credentials to be set."'
+    )
+    llm, _ = adapter(error=sdk_error)
+    with pytest.raises(LLMNotConfiguredError):
+        await llm.respond("sys", [])
+
+    client = make_client(llm)
+    msg = client.post("/api/chat", json={"message": "buy 1 AAPL"}).json()["message"]
+    assert msg["content"] == NOT_CONFIGURED_MESSAGE
+    assert "ANTHROPIC_API_KEY" in msg["content"] and "LLM_MOCK=true" in msg["content"]
+    assert msg["actions"] == []
+    assert client.get("/api/portfolio").json()["positions"] == []
+
+
+async def test_unrelated_type_error_is_generic_failure():
+    llm, _ = adapter(error=TypeError("unsupported operand"))
+    with pytest.raises(LLMError) as e:
+        await llm.respond("sys", [])
+    assert not isinstance(e.value, LLMNotConfiguredError)
 
 
 async def test_anthropic_exception_is_failure():

@@ -8,7 +8,7 @@ from typing import Any
 
 from app.services import ServiceError, Services
 
-from .client import LLMClient, LLMError
+from .client import LLMClient, LLMError, LLMNotConfiguredError
 from .schemas import ChatResponse
 
 logger = logging.getLogger(__name__)
@@ -130,9 +130,8 @@ async def handle_chat(services: Services, llm: LLMClient, user_text: str) -> dic
         response = await llm.respond(system, messages)
     except LLMError as e:
         logger.warning("LLM call failed: %s", e)
-        return services.db.add_chat_message(
-            "assistant", FAILURE_MESSAGE.format(reason=e), [], services.user_id
-        )
+        text = str(e) if isinstance(e, LLMNotConfiguredError) else FAILURE_MESSAGE.format(reason=e)
+        return services.db.add_chat_message("assistant", text, [], services.user_id)
 
     actions = await execute_actions(services, response)
     return services.db.add_chat_message("assistant", response.message, actions, services.user_id)
