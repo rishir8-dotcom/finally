@@ -88,7 +88,8 @@ test.describe.serial("Trading", () => {
     expect(body.portfolio).toHaveProperty("cash_balance");
 
     const bad = await request.post("/api/portfolio/trade", { data: { ticker: "AAPL", quantity: 0, side: "buy" } });
-    expect([400, 422]).toContain(bad.status());
+    expect(bad.status()).toBe(400);
+    expect(typeof (await bad.json()).detail).toBe("string");
 
     const tooMany = await request.post("/api/portfolio/trade", { data: { ticker: "AAPL", quantity: 100000, side: "sell" } });
     expect(tooMany.status()).toBe(400);

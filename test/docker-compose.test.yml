@@ -7,7 +7,8 @@
 name: finally-e2e
 
 services:
-  app:
+  # NOT named "app": Chromium HSTS-upgrades the bare host "app" (.app is a preloaded TLD) to https.
+  finally:
     build:
       context: ..
       dockerfile: Dockerfile
@@ -30,11 +31,11 @@ services:
     # Keep this tag in lockstep with @playwright/test in test/package.json.
     image: mcr.microsoft.com/playwright:v1.65.2-noble
     depends_on:
-      app:
+      finally:
         condition: service_healthy
     working_dir: /e2e
     environment:
-      BASE_URL: http://app:8000
+      BASE_URL: http://finally:8000
       CI: "1"
     volumes:
       - ./:/e2e
