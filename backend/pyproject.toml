@@ -10,6 +10,9 @@ dependencies = [
     "numpy>=2.0.0",
     "massive>=2.2,<3",  # 2.x field names (sip_timestamp, SnapshotMarketType) are relied on
     "tzdata>=2024.1",  # zoneinfo needs a tz database; slim images may not ship one
+    "anthropic>=2.17.0",
+    "pydantic>=2.12.5",
+    "python-dotenv>=1.2.1",
 ]
 
 [project.optional-dependencies]
@@ -19,6 +22,7 @@ dev = [
     "pytest-cov>=5.0.0",
     "ruff>=0.7.0",
     "rich>=13.0.0",  # market_data_demo.py only
+    "httpx>=0.29.0",
 ]
 
 [build-system]

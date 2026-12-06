@@ -7,6 +7,30 @@ cd backend
 uv sync --extra dev   # Install all dependencies including test/lint tools
 ```
 
+## App Layout
+
+```bash
+DB_PATH=/tmp/finally.db LLM_MOCK=true uv run uvicorn app.main:app --port 8000 --timeout-graceful-shutdown 3
+```
+
+- `app/main.py` — `create_app()` / `app`. Lifespan: `Database.init()` (lazy schema + seed), `PriceCache`,
+  market source started with watchlist ∪ positions (held tickers seeded at last fill), snapshot task
+  (startup + every 30s), LLM client (`app.state.llm`, pre-set it in tests). Mounts SSE, `/api` routes,
+  then `STATIC_DIR` (default `backend/static`) at `/` if it exists. Loads repo-root `.env` (no override).
+  Body-validation errors become 400 with a string `detail`.
+- `app/db/` — `schema.sql` + `Database` (one sqlite3 connection + lock; `transaction()` for atomic work).
+  `DB_PATH` env, default `<repo>/db/finally.db`.
+- `app/services.py` — `Services(db, cache, source)`: `portfolio_view()`, `trade()`, `add_watchlist()`,
+  `remove_watchlist()`, `watchlist_view()`, `sync_tracked_tickers()` (the only tracked-set rule), and pure
+  `execute_trade()`. Raises `ServiceError(status_code, detail)`. Routes and chat both use it.
+- `app/routes.py` — REST endpoints per `planning/API_CONTRACT.md`.
+- `app/llm/` — `schemas.py` (`ChatResponse`), `client.py` (`AnthropicLLM`: `claude-sonnet-5-5`,
+  `messages.parse(output_format=ChatResponse)`, effort low; `MockLLM` for `LLM_MOCK=true`; both raise
+  `LLMError`), `chat.py` (`handle_chat`: context + last 20 messages → LLM → execute → persist).
+
+Tests: `tests/test_db.py`, `test_portfolio.py`, `test_routes.py`, `test_chat.py`; `tests/app_fakes.py` has a
+static-price `StaticSource`; `tests/conftest.py` has `client` / `make_client(llm=...)` fixtures.
+
 ## Market Data API
 
 The market data subsystem lives in `app/market/` and knows nothing about the DB.
