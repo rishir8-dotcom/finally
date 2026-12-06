@@ -1,0 +1,43 @@
+# E2E test stack: the app (mock LLM, simulator, fresh throwaway DB) + a Playwright runner.
+#
+#   docker compose -f test/docker-compose.test.yml up --build --abort-on-container-exit --exit-code-from playwright
+#   docker compose -f test/docker-compose.test.yml down -v
+#
+# The HTML report is written to test/playwright-report/ on the host.
+name: finally-e2e
+
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: finally:e2e
+    environment:
+      LLM_MOCK: "true"
+      ANTHROPIC_API_KEY: ""
+      MASSIVE_API_KEY: ""    # always the deterministic in-process simulator
+    # Fresh database on every run: an in-memory tmpfs instead of the finally-data volume.
+    tmpfs:
+      - /app/db
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+      start_period: 5s
+
+  playwright:
+    # Keep this tag in lockstep with @playwright/test in test/package.json.
+    image: mcr.microsoft.com/playwright:v1.65.2-noble
+    depends_on:
+      app:
+        condition: service_healthy
+    working_dir: /e2e
+    environment:
+      BASE_URL: http://app:8000
+      CI: "1"
+    volumes:
+      - ./:/e2e
+      - /e2e/node_modules   # container-local deps; never clobber the host's node_modules
+    ipc: host
+    command: ["sh", "-c", "npm ci --no-audit --no-fund && npx playwright test"]
