@@ -28,6 +28,26 @@ def test_mock_commands_case_insensitive_and_ordered():
     ]
 
 
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("buy 2 shares in JPM", ("buy", 2.0, "JPM")),
+        ("buy 2 shares of JPM", ("buy", 2.0, "JPM")),
+        ("Sell 1 share of aapl", ("sell", 1.0, "AAPL")),
+        ("buy 3 of MSFT", ("buy", 3.0, "MSFT")),
+        ("buy 4 NVDA", ("buy", 4.0, "NVDA")),
+    ],
+)
+def test_mock_skips_filler_between_qty_and_ticker(text, expected):
+    (t,) = mock_response(text).trades
+    assert (t.side, t.quantity, t.ticker) == expected
+
+
+def test_mock_filler_alone_is_not_a_ticker():
+    r = mock_response("buy 2 shares")
+    assert r.trades == [] and r.message == MOCK_HELLO_MESSAGE
+
+
 # -- fake LLM clients ------------------------------------------------------------------
 
 

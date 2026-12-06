@@ -67,7 +67,8 @@ class AnthropicLLM:
 
 
 _COMMAND_RE = re.compile(
-    r"\b(?:(?P<side>buy|sell)\s+(?P<qty>\d+(?:\.\d+)?)\s+(?P<tticker>[A-Za-z][A-Za-z0-9.\-]*)"
+    r"\b(?:(?P<side>buy|sell)\s+(?P<qty>\d+(?:\.\d+)?)\s+(?:(?:shares?|of|in)\s+)*"
+    r"(?!(?:shares?|of|in)\b)(?P<tticker>[A-Za-z][A-Za-z0-9.\-]*)"  # filler is never a ticker
     r"|(?P<wl>add|watch|unwatch|remove)\s+(?P<wticker>[A-Za-z][A-Za-z0-9.\-]*))",
     re.IGNORECASE,
 )
