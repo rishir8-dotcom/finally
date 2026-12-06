@@ -1,0 +1,20 @@
+# Optional convenience wrapper — equivalent to scripts/start_mac.sh:
+#   docker compose up -d --build     # build + start on http://localhost:8000
+#   docker compose down              # stop (the finally-data volume, and your data, persist)
+services:
+  app:
+    build: .
+    image: finally:latest
+    container_name: finally
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false   # without .env: simulator market data; chat needs ANTHROPIC_API_KEY or LLM_MOCK=true
+    volumes:
+      - finally-data:/app/db
+    restart: unless-stopped
+
+volumes:
+  finally-data:
+    name: finally-data
