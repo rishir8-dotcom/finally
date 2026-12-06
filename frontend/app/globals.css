@@ -1,0 +1,88 @@
+@import "tailwindcss";
+
+/*
+ * FinAlly terminal palette. Surfaces step up in lightness with elevation;
+ * the three brand colors each have exactly one job:
+ *   yellow  — focus: the selected ticker, the brand mark, keyboard focus
+ *   blue    — data: chart lines, links, informational badges
+ *   purple  — commit: submit buttons (send, add, trade)
+ * Green/red are reserved for price direction and P&L.
+ */
+@theme {
+  --color-canvas: #0d1117;
+  --color-panel: #121821;
+  --color-raised: #19212c;
+  --color-rule: #253041;
+  --color-rule-strong: #34425a;
+  --color-ink: #d8dee8;
+  --color-muted: #8793a6;
+  --color-faint: #5b6779;
+  --color-accent: #ecad0a;
+  --color-info: #209dd7;
+  --color-commit: #753991;
+  --color-commit-hover: #8a48a9;
+  --color-up: #3fb96f;
+  --color-down: #f0605d;
+  --color-up-wash: rgba(63, 185, 111, 0.24);
+  --color-down-wash: rgba(240, 96, 93, 0.24);
+
+  --font-sans: "Inter", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+}
+
+html,
+body {
+  height: 100%;
+}
+
+body {
+  background: var(--color-canvas);
+  color: var(--color-ink);
+  font-family: var(--font-sans);
+  font-feature-settings: "tnum" 1, "cv11" 1;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 1px;
+}
+
+/* Price flash: the class snaps the background on (no transition), removing it
+   lets the base transition fade it out over ~500ms. */
+.flashable {
+  transition: background-color 500ms ease-out;
+}
+.flashable.flash-up {
+  background-color: var(--color-up-wash);
+  transition: none;
+}
+.flashable.flash-down {
+  background-color: var(--color-down-wash);
+  transition: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .flashable {
+    transition: none;
+  }
+}
+
+/* Thin, quiet scrollbars for dense panels. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-rule-strong) transparent;
+}
+
+@keyframes pulse-dot {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
+}
+.animate-pulse-dot {
+  animation: pulse-dot 1.2s ease-in-out infinite;
+}
